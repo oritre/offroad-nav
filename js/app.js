@@ -8,6 +8,7 @@ import { guide, openReader, openImage, closeReader, toggleSpeak, normalizeRoute,
 import { applyEdits, editId, needsFix } from './routeEdit.js';
 import { listDriveRoutes, getDriveRoute, getDriveImage, DRIVE_FOLDER } from './drive.js';
 import { $, esc, openSheet, closeSheet, sheetOpen, toast, swatches, bindSwatches } from './ui.js';
+import { nakeb, LEVELS, ATTRS, DURATIONS, SEASONS, NEW_DAYS, NAKEB_SITE, levelColor, configFromHash, addNakebIcons, emptyFilter } from './nakeb.js';
 
 const ISRAEL = [35.0, 31.6];
 const settings = {
@@ -17,7 +18,12 @@ const settings = {
   wiki: await idb.kvGet('wiki', false),
   hillshade: await idb.kvGet('hillshade', false),
   terrain: await idb.kvGet('terrain', false),
+  nakeb: await idb.kvGet('nakebOn', true),
 };
+await nakeb.load();
+// Nakeb state (declared up here: the map's load handler and the sync callback can run before the rest of the module).
+const NAKEB_CFG_ID = 'cfg-nakeb';
+let nakebShown = null, nakebBusy = false, nakebRecheck;
 const view = await idb.kvGet('view', { center: ISRAEL, zoom: 7.5 });
 // Hand-correction mode for the active guided route (see the editor section below); null when not editing.
 let editor = null;
@@ -51,6 +57,10 @@ map.on('load', () => {
   map.addSource('navline', { type: 'geojson', data: empty() });
   map.addSource('accuracy', { type: 'geojson', data: empty() });
   map.addSource('editpts', { type: 'geojson', data: empty() });
+  map.addSource('nakeb', { type: 'geojson', data: empty() });
+  map.addSource('nakebpois', { type: 'geojson', data: empty() });
+  map.addSource('nakebtrack', { type: 'geojson', data: empty() });
+  addNakebIcons(map);
 
   map.addLayer({ id: 'accuracy', type: 'fill', source: 'accuracy', paint: { 'fill-color': '#1a73e8', 'fill-opacity': 0.12 } });
   map.addLayer({ id: 'guide-drive', type: 'line', source: 'guide', filter: ['==', ['get', 'kind'], 'drive'],
@@ -62,6 +72,13 @@ map.on('load', () => {
   // Walking line traced from a drawn map with a weak fit: dashed and lighter, as a hint only.
   map.addLayer({ id: 'guide-walk-approx', type: 'line', source: 'guide', filter: ['==', ['get', 'kind'], 'walk-approx'],
     paint: { 'line-color': '#7d3cff', 'line-width': 4, 'line-opacity': 0.6, 'line-dasharray': [1.5, 1.5] } });
+  // Opened Nakeb route: main line in Nakeb brown with a white casing, alternatives dashed blue (as on the site).
+  map.addLayer({ id: 'nakebtrack-casing', type: 'line', source: 'nakebtrack', filter: ['==', ['get', 'main'], true],
+    paint: { 'line-color': '#ffffff', 'line-width': 8, 'line-opacity': 0.85 }, layout: { 'line-cap': 'round', 'line-join': 'round' } });
+  map.addLayer({ id: 'nakebtrack-main', type: 'line', source: 'nakebtrack', filter: ['==', ['get', 'main'], true],
+    paint: { 'line-color': '#a0522d', 'line-width': 5 }, layout: { 'line-cap': 'round', 'line-join': 'round' } });
+  map.addLayer({ id: 'nakebtrack-alt', type: 'line', source: 'nakebtrack', filter: ['==', ['get', 'main'], false],
+    paint: { 'line-color': '#0091ea', 'line-width': 4, 'line-dasharray': [2, 2] } });
   map.addLayer({ id: 'mine-lines', type: 'line', source: 'mine', filter: ['==', ['geometry-type'], 'LineString'],
     paint: { 'line-color': ['coalesce', ['get', 'color'], '#d63b2f'], 'line-width': 4 }, layout: { 'line-cap': 'round', 'line-join': 'round' } });
   map.addLayer({ id: 'rec-line', type: 'line', source: 'rec', paint: { 'line-color': '#d63b2f', 'line-width': 4, 'line-dasharray': [1, 1] } });
@@ -73,6 +90,15 @@ map.on('load', () => {
   map.addLayer({ id: 'mine-points', type: 'circle', source: 'mine', filter: ['==', ['geometry-type'], 'Point'],
     paint: { 'circle-radius': 8, 'circle-color': ['coalesce', ['get', 'color'], '#7d3cff'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5 } });
 
+  map.addLayer({ id: 'nakeb-pois', type: 'symbol', source: 'nakebpois', minzoom: 12,
+    layout: { 'icon-image': 'nakeb-poi', 'icon-allow-overlap': true } });
+  map.addLayer({ id: 'nakeb-pts', type: 'symbol', source: 'nakeb',
+    layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 7, 0.75, 12, 1] } });
+  for (const id of ['nakeb-pts', 'nakeb-pois']) {
+    map.on('click', id, e => showNakebPopup(e.features[0]));
+    map.on('mouseenter', id, () => map.getCanvas().style.cursor = 'pointer');
+    map.on('mouseleave', id, () => map.getCanvas().style.cursor = '');
+  }
   for (const id of ['pois', 'mine-points', 'mine-lines']) {
     map.on('click', id, e => showFeaturePopup(e.features[0], e.lngLat));
     map.on('mouseenter', id, () => map.getCanvas().style.cursor = 'pointer');
@@ -82,6 +108,8 @@ map.on('load', () => {
   refreshPois();
   restoreRecording();
   restoreGuide();
+  renderNakeb();
+  nakebStartup();
 });
 map.on('moveend', debounce(refreshPois, 800));
 
@@ -107,7 +135,8 @@ async function deleteItem(id) {
   await saveItem({ ...it, deleted: true, geometry: { type: 'Point', coordinates: [0, 0] } });
 }
 // Route corrections (kind 'routeEdit') are synced like other items but are not shown as my points or tracks.
-function liveItems(kind) { return [...items.values()].filter(i => !i.deleted && (kind ? i.kind === kind : i.kind !== 'routeEdit')); }
+// Settings synced between devices (kind 'config', e.g. the Nakeb connection) are not shown either.
+function liveItems(kind) { return [...items.values()].filter(i => !i.deleted && (kind ? i.kind === kind : i.kind !== 'routeEdit' && i.kind !== 'config')); }
 
 function renderMine() {
   const src = map.getSource('mine'); if (!src) return;
@@ -129,6 +158,9 @@ sync.init(async remote => {
   renderMine();
   // A correction made on another device applies to the route running here right away.
   if (guide.route && !editor && remote.some(r => r.kind === 'routeEdit' && r.routeId === guide.route.id)) reloadActiveRoute();
+  // The Nakeb connection set up on another device.
+  const cfg = remote.find(r => r.id === NAKEB_CFG_ID && !r.deleted);
+  if (cfg && await nakeb.setConfig(cfg)) refreshNakeb(true);
 }).catch(() => toast('הסנכרון לא זמין כרגע'));
 
 // ---------------------------------------------------------------- open data
@@ -579,8 +611,235 @@ $('#fileInput').onchange = async e => {
   e.target.value = '';
 };
 
+// ---------------------------------------------------------------- Nakeb routes (nakeb.co.il, private copy on the home Pi)
+
+function renderNakeb() {
+  const src = map.getSource('nakeb'); if (!src) return;
+  const rows = settings.nakeb ? nakeb.filtered() : [];
+  src.setData(nakeb.pointsGeoJSON(rows));
+  map.getSource('nakebpois').setData(nakeb.poisGeoJSON(rows));
+  const fab = $('#btnNakeb');
+  fab.classList.toggle('hidden', !nakeb.cfg && !nakeb.rows.length);
+  fab.classList.toggle('active', settings.nakeb && nakeb.activeFilterCount() > 0);
+}
+
+async function nakebStartup() {
+  const fromLink = configFromHash();
+  if (fromLink) {
+    history.replaceState(null, '', location.pathname + location.search);
+    await nakeb.setConfig(fromLink);
+    await saveItem({ id: NAKEB_CFG_ID, kind: 'config', name: 'nakeb', u: nakeb.cfg.u, k: nakeb.cfg.k, geometry: { type: 'Point', coordinates: [0, 0] } });
+    toast('מסלולי נקב חוברו. טוען…');
+  } else if (!nakeb.cfg) {
+    const it = items.get(NAKEB_CFG_ID);
+    if (it && !it.deleted) await nakeb.setConfig(it);
+  }
+  renderNakeb();
+  refreshNakeb(!!fromLink);
+}
+
+// Every time the app opens (and when it comes back to the screen after a while): ask the Pi for new Nakeb routes.
+async function refreshNakeb(loud = false) {
+  if (!nakeb.cfg || nakebBusy || !navigator.onLine) return;
+  nakebBusy = true;
+  try {
+    const { added, changed } = await nakeb.refresh();
+    if (changed) renderNakeb();
+    if (added.length) toast(added.length === 1 ? `נקב: מסלול חדש: ${added[0].t}` : `נקב: ${added.length} מסלולים חדשים`, 4500);
+    else if (loud) toast(nakeb.rows.length ? `נקב: ${nakeb.rows.length} מסלולים` : 'נקב: הבית עוד מוריד את המסלולים, ננסה שוב בעוד כמה דקות', 4000);
+    // The Pi is checking the site right now: look again in a few minutes to pick up what it finds.
+    clearTimeout(nakebRecheck);
+    if (nakeb.syncing) nakebRecheck = setTimeout(() => refreshNakeb(), 3 * 60e3);
+    if (sheetOpen() === 'nakeb') panels.nakeb();
+  } catch (e) {
+    if (e.key) toast('נקב: המפתח לא מתאים. חבר מחדש מהפאנל "מסלולי נקב" בהום אסיסטנט', 5000);
+    else if (loud) toast('נקב: אין חיבור לשרת הבית כרגע. מה שכבר שמור במכשיר עובד.', 4000);
+  } finally { nakebBusy = false; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && Date.now() - nakeb.checkedAt > 15 * 60e3) refreshNakeb();
+});
+window.addEventListener('online', () => refreshNakeb());
+
+const nakebSub = r => [r.l, r.km != null ? `${r.km} ק"מ` : '', r.d, r.r ? `★${r.r}${r.rc ? ` (${r.rc})` : ''}` : ''].filter(Boolean).join(' · ');
+const thumb = url => url ? `<img class="nakeb-img" src="${esc(url)}" alt="" loading="lazy" onerror="this.remove()">` : '';
+
+function showNakebPopup(f) {
+  if (editor) return;
+  const p = f.properties, coord = f.geometry.coordinates;
+  popup?.remove();
+  if (p.nakebPoi != null) {
+    const r = nakeb.row(p.nakebPoi);
+    popup = new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(coord).setHTML(`<div class="popup"><h4>◆ ${esc(p.name)}</h4>
+      <p>נקודת עניין במסלול נקב: ${esc(r?.t || '')}</p><div class="btns"><button class="btn primary" data-act="nav">נווט לכאן</button>
+      <button class="btn" data-act="hike">למסלול</button><button class="btn" data-act="save">שמור אצלי</button></div></div>`).addTo(map);
+  } else {
+    const r = nakeb.row(p.nakeb); if (!r) return;
+    popup = new maplibregl.Popup({ maxWidth: '290px' }).setLngLat(coord).setHTML(`<div class="popup nakeb-pop"><div class="nakeb-tag">נקב${nakeb.isNew(r) ? ' · חדש' : ''}</div>
+      <h4>${esc(r.t)}</h4>${thumb(r.img)}${r.p ? `<p>${esc(r.p)}</p>` : ''}
+      <p class="nakeb-meta"><span class="lvl" style="background:${levelColor(r.l)}">${esc(r.l || '')}</span> ${esc(nakebSub({ ...r, l: '' }))}</p>
+      <div class="btns"><button class="btn primary" data-act="hike">מסלול ותיאור</button><button class="btn" data-act="nav">נווט להתחלה</button></div></div>`).addTo(map);
+  }
+  const el = popup.getElement();
+  const hid = p.nakebPoi ?? p.nakeb;
+  el.querySelector('[data-act=hike]').onclick = () => { popup.remove(); openNakebHike(hid); };
+  el.querySelector('[data-act=nav]').onclick = () => { popup.remove(); startNav({ name: p.name, coord }); };
+  el.querySelector('[data-act=save]')?.addEventListener('click', async () => {
+    popup.remove();
+    await saveItem({ id: uid(), kind: 'point', name: p.name, desc: `נקב: ${p.hike}\n${NAKEB_SITE}/hike/${hid}`, color: '#00897b', geometry: { type: 'Point', coordinates: coord } });
+    toast('נשמר בנקודות שלי');
+  });
+}
+
+function drawNakebTrack(d) {
+  const features = (d.lines || []).map((line, i) => ({ type: 'Feature', geometry: { type: 'LineString', coordinates: line.map(c => c.slice(0, 2)) }, properties: { main: i === 0 } }));
+  map.getSource('nakebtrack').setData({ type: 'FeatureCollection', features });
+  nakebShown = { id: d.id, data: d };
+  if (features.length) map.fitBounds(bboxOf({ type: 'FeatureCollection', features }), { padding: { top: 60, bottom: Math.round(innerHeight * 0.45), left: 40, right: 40 }, maxZoom: 15 });
+  else if (d.start) map.flyTo({ center: d.start, zoom: 14 });
+}
+function clearNakebTrack() { map.getSource('nakebtrack')?.setData(empty()); nakebShown = null; }
+
+// Same shape as a guided route, so the existing map download works for a Nakeb route too.
+const nakebAsRoute = d => ({ id: `nakeb-${d.id}`, title: d.title, line: (d.lines?.[0] || []).map(c => c.slice(0, 2)), driveLine: [],
+  extraLines: (d.lines || []).slice(1).map(l => l.map(c => c.slice(0, 2))), stations: [], start: d.start });
+
+async function openNakebHike(id) {
+  const r = nakeb.row(id);
+  openSheet('nakebHike', r?.t || 'מסלול נקב', '<p class="note">טוען…</p>');
+  let d;
+  try { d = await nakeb.hike(id); } catch {
+    openSheet('nakebHike', r?.t || 'מסלול נקב', `<p class="note">${navigator.onLine ? 'לא הצלחתי לטעון את המסלול משרת הבית.' : 'אין קליטה, והמסלול הזה עוד לא נשמר במכשיר.'}</p>
+      <div class="btns"><a class="btn" href="${NAKEB_SITE}/hike/${+id}" target="_blank" rel="noopener">פתח באתר נקב</a></div>`);
+    return;
+  }
+  drawNakebTrack(d);
+  const maps = await idb.kvGet('routeMaps', {});
+  const stat = (k, v) => v || v === 0 ? `<div><span>${k}</span><b>${esc(v)}</b></div>` : '';
+  const len = d.length_km ?? r?.km;
+  openSheet('nakebHike', d.title, `
+    <div class="nakeb-tag">מסלול מאתר נקב${r && nakeb.isNew(r) ? ' · חדש' : ''}</div>
+    ${d.prolog ? `<p class="nakeb-prolog">${esc(d.prolog)}</p>` : ''}
+    ${thumb(d.picture)}
+    <div class="nakeb-stats">
+      <div><span>רמת קושי</span><b style="color:${levelColor(d.level)}">${esc(d.level || '')}</b></div>
+      ${stat('אורך', len != null ? `${len} ק"מ` : '')}${stat('משך', d.duration)}
+      ${stat('עלייה מצטברת', d.ascent != null ? `${d.ascent} מ'` : '')}${stat('ירידה מצטברת', d.descent != null ? `${d.descent} מ'` : '')}
+      ${stat('דירוג', d.rating ? `★${d.rating} (${d.ratings || 0})` : '')}${stat('אזור', d.area)}${stat('עונה', (d.season || []).join(', '))}
+      ${stat('התחלה', d.startName)}${stat('סיום', d.endName)}${stat('סימון', d.color)}${stat('אפשר הפוך', d.reverse)}
+    </div>
+    ${(d.attributes || []).length ? `<div class="chips">${d.attributes.map(a => `<span class="chipx">${esc(a)}</span>`).join('')}</div>` : ''}
+    <div class="btns"><button class="btn primary" id="nkNav">נווט להתחלה</button><button class="btn" id="nkFit">הצג על המפה</button>
+      <button class="btn" id="nkSave">שמור אצלי</button><button class="btn" id="nkMaps">${maps[`nakeb-${d.id}`] ? '✓ מפות שמורות' : '⬇ מפות לבלי קליטה'}</button><button class="btn" id="nkGpx">📤 GPX</button></div>
+    ${(d.lines || []).length > 1 ? '<p class="note">הקו החום הוא המסלול. קו כחול מקווקו: חלופה או קטע נוסף שמופיע באתר.</p>' : ''}
+    ${(d.sections || []).map(s => `<div class="group">${esc(s.h)}</div><div class="nakeb-text">${esc(s.text)}</div>`).join('')}
+    ${(d.pois || []).length ? `<div class="group">נקודות עניין במסלול (${d.pois.length})</div>${d.pois.map((p, i) => `<div class="row" data-poi="${i}"><span>◆</span><div class="grow"><div class="title">${esc(p.title)}</div></div><button class="btn" data-poinav="${i}">נווט</button></div>`).join('')}` : ''}
+    ${(d.related || []).length ? `<div class="group">מסלולים קשורים</div>${d.related.map(x => x.id ? `<div class="row" data-rel="${x.id}"><span>🥾</span><div class="grow"><div class="title">${esc(x.title)}</div></div></div>` : `<div class="row"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></div>`).join('')}` : ''}
+    <div class="group">קישורים</div>
+    <div class="btns"><a class="btn" href="${esc(d.link || `${NAKEB_SITE}/hike/${d.id}`)}" target="_blank" rel="noopener">באתר נקב</a>
+      ${d.ihm ? `<a class="btn" href="${esc(d.ihm)}" target="_blank" rel="noopener">Israel Hiking Map</a>` : ''}
+      ${d.offroad ? `<a class="btn" href="${esc(d.offroad)}" target="_blank" rel="noopener">אופרואד</a>` : ''}</div>
+    <p class="note">המידע מאתר נקב (nakeb.co.il), לשימוש אישי. לפני יציאה לשטח בדקו בטיחות, שטחי אש וסגירות מול הגורמים המוסמכים.</p>`, root => {
+    const start = d.start || d.lines?.[0]?.[0]?.slice(0, 2);
+    root.querySelector('#nkNav').onclick = () => { if (!start) return toast('למסלול אין נקודת התחלה'); closeSheet(); startNav({ name: `תחילת ${d.title}`, coord: start }); };
+    root.querySelector('#nkFit').onclick = () => { closeSheet(); drawNakebTrack(d); };
+    root.querySelector('#nkSave').onclick = async () => {
+      const main = d.lines?.[0];
+      if (!main) return toast('למסלול אין קו');
+      await saveItem({ id: uid(), kind: 'track', name: d.title, desc: [d.prolog, `נקב: ${d.link || `${NAKEB_SITE}/hike/${d.id}`}`].filter(Boolean).join('\n'), color: '#a0522d',
+        geometry: { type: 'LineString', coordinates: main } });
+      toast('המסלול נשמר אצלך (ומסתנכרן למכשירים)');
+    };
+    root.querySelector('#nkMaps').onclick = async () => { await downloadRouteMaps(nakebAsRoute(d)); if (sheetOpen() === 'nakebHike') openNakebHike(d.id); };
+    root.querySelector('#nkGpx').onclick = async () => {
+      const its = (d.lines || []).map((l, i) => ({ kind: 'track', name: i ? `${d.title} (חלופה ${i})` : d.title, geometry: { type: 'LineString', coordinates: l } }))
+        .concat((d.pois || []).map(p => ({ kind: 'point', name: p.title, geometry: { type: 'Point', coordinates: [p.lon, p.lat] } })));
+      const how = await shareOrDownload(`nakeb-${d.id}.gpx`, toGPX(its, d.title));
+      if (how === 'downloaded') toast('קובץ ה-GPX ירד');
+    };
+    root.querySelectorAll('[data-poi]').forEach(b => b.onclick = e => { if (e.target.dataset.poinav) return; const p = d.pois[b.dataset.poi]; map.flyTo({ center: [p.lon, p.lat], zoom: 15 }); });
+    root.querySelectorAll('[data-poinav]').forEach(b => b.onclick = () => { const p = d.pois[b.dataset.poinav]; closeSheet(); startNav({ name: p.title, coord: [p.lon, p.lat] }); });
+    root.querySelectorAll('[data-rel]').forEach(b => b.onclick = () => openNakebHike(b.dataset.rel));
+  });
+}
+
 // ---------------------------------------------------------------- panels
 const panels = {
+  // Nakeb routes: filters like a hiking app (difficulty, length, duration, area, season, features); the map shows only what passes.
+  nakeb() {
+    const f = nakeb.filter, rows0 = nakeb.rows;
+    const ago = t => { if (!t) return 'עוד לא'; const m = Math.round((Date.now() - t) / 60e3); return m < 1 ? 'עכשיו' : m < 60 ? `לפני ${m} דק'` : m < 1440 ? `לפני ${Math.round(m / 60)} שע'` : new Date(t).toLocaleDateString('he-IL'); };
+    const newCount = rows0.filter(r => nakeb.isNew(r)).length;
+    const opt = (list, v) => list.map(x => `<option value="${esc(x)}" ${x === v ? 'selected' : ''}>${esc(x)}</option>`).join('');
+    openSheet('nakeb', '🥾 מסלולי נקב', `
+      ${nakeb.cfg ? `<p class="note">${rows0.length} מסלולים מאתר נקב · עודכן ${ago(nakeb.checkedAt)}${nakeb.syncing ? ' · הבית בודק עכשיו אם יש חדשים' : ''}${newCount ? ` · <b>${newCount} חדשים</b> (${NEW_DAYS} יום אחרונים)` : ''}</p>`
+        : `<p class="note">עוד לא מחובר. בהום אסיסטנט פתח את הפאנל "מסלולי נקב" ולחץ "פתח את אפליקציית הניווט וחבר אותה". מספיק פעם אחת: החיבור עובר לבד לשאר המכשירים שמחוברים לחשבון.</p>
+           <label class="field"><span>או הדבק כאן את קישור החיבור</span><input id="nkLink" placeholder="https://oritre.github.io/offroad-nav/#nakeb=…"></label>
+           <div class="btns"><button class="btn primary" id="nkConnect">חבר</button></div>`}
+      <label class="row"><input type="checkbox" id="nkOn" ${settings.nakeb ? 'checked' : ''}><div class="grow"><div class="title">הצג את מסלולי נקב על המפה</div><div class="sub">סימון "נ" בצבע הקושי, בנקודת ההתחלה. נקודה צהובה = מסלול חדש</div></div></label>
+      <input id="nkQ" class="searchq" type="search" placeholder="חיפוש: שם מסלול, נחל, מעיין, אזור…" value="${esc(f.q)}">
+      <div class="group">רמת קושי</div>
+      <div class="chips">${LEVELS.map(l => `<button class="chipx lvlchip${f.levels.includes(l.name) ? ' on' : ''}" data-lvl="${esc(l.name)}" style="--c:${l.color}">${esc(l.name)} <small>${rows0.filter(r => r.l === l.name).length}</small></button>`).join('')}</div>
+      <div class="filters">
+        <label>אורך עד (ק"מ)<input id="nkKm" type="number" min="0" step="1" placeholder="ללא הגבלה" value="${esc(f.maxKm)}"></label>
+        <label>משך<select id="nkDur"><option value="">הכל</option>${opt(DURATIONS, f.dur)}</select></label>
+        <label>אזור<select id="nkArea"><option value="">הכל</option>${opt(nakeb.areas(), f.area)}</select></label>
+        <label>עונה מומלצת<select id="nkSeason"><option value="">הכל</option>${opt(SEASONS, f.season)}</select></label>
+      </div>
+      <div class="chips">${ATTRS.map(a => `<button class="chipx${f.attrs.includes(a) ? ' on' : ''}" data-attr="${esc(a)}">${esc(a)}</button>`).join('')}
+        <button class="chipx${f.onlyNew ? ' on' : ''}" id="nkNew">רק חדשים</button></div>
+      <div class="filters"><label>מיון<select id="nkSort">${[['near', 'הכי קרוב אליי'], ['name', 'לפי שם'], ['len', 'הכי קצר'], ['rating', 'הכי מדורג'], ['new', 'הכי חדש']].map(([v, t]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+        <div class="btns" style="align-items:end"><button class="btn" id="nkReset">נקה סינון</button></div></div>
+      <p class="note" id="nkCount"></p>
+      <div id="nkList"></div>
+      ${nakeb.cfg ? `<div class="group">עדכון ושמירה</div>
+        <div class="btns"><button class="btn" id="nkRefresh">בדוק עכשיו אם יש חדשים</button><button class="btn" id="nkAll">שמור את כל המסלולים במכשיר</button></div>
+        <p class="note">האפליקציה בודקת לבד בכל פתיחה. מסלול שפתחת נשמר במכשיר ועובד גם בלי קליטה; "שמור את כל המסלולים" שומר את כולם מראש.</p>` : ''}`, root => {
+      const list = root.querySelector('#nkList');
+      const show = () => {
+        const here = me?.coord || map.getCenter().toArray();
+        let rows = nakeb.filtered();
+        for (const r of rows) r.dist = r.lat != null ? distance(here, [r.lon, r.lat]) : Infinity;
+        const by = { near: (a, b) => a.dist - b.dist, name: (a, b) => a.t.localeCompare(b.t, 'he'), len: (a, b) => (a.km ?? 1e9) - (b.km ?? 1e9),
+          rating: (a, b) => (b.r || 0) - (a.r || 0) || (b.rc || 0) - (a.rc || 0), new: (a, b) => (b.new || 0) - (a.new || 0) || b.id - a.id }[f.sort] || (() => 0);
+        rows.sort(by);
+        root.querySelector('#nkCount').textContent = `${rows.length} מתוך ${rows0.length} מסלולים${rows.length > 80 ? ' (מוצגים 80 הראשונים; כולם על המפה)' : ''}`;
+        list.innerHTML = rows.slice(0, 80).map(r => `<div class="row" data-hike="${r.id}"><span class="nakeb-badge" style="background:${levelColor(r.l)}">נ</span>
+          <div class="grow"><div class="title">${esc(r.t)}${nakeb.isNew(r) ? ' <span class="newtag">חדש</span>' : ''}</div><div class="sub">${esc([nakebSub(r), r.a, r.dist < Infinity ? fmtDist(r.dist) + ' ממך' : ''].filter(Boolean).join(' · '))}</div></div></div>`).join('')
+          || `<p class="note">${rows0.length ? 'אין מסלולים שעונים על הסינון.' : nakeb.cfg ? 'עוד אין מסלולים. הבית מוריד אותם בפעם הראשונה (בערך שעה).' : ''}</p>`;
+        list.querySelectorAll('[data-hike]').forEach(b => b.onclick = () => openNakebHike(b.dataset.hike));
+      };
+      const changed = () => { nakeb.saveFilter(); renderNakeb(); show(); };
+      root.querySelector('#nkOn').onchange = e => { settings.nakeb = e.target.checked; idb.kvSet('nakebOn', settings.nakeb); if (!settings.nakeb) clearNakebTrack(); renderNakeb(); };
+      root.querySelector('#nkQ').oninput = debounce(e => { f.q = e.target.value; changed(); }, 200);
+      root.querySelectorAll('[data-lvl]').forEach(b => b.onclick = () => {
+        const v = b.dataset.lvl; f.levels = f.levels.includes(v) ? f.levels.filter(x => x !== v) : [...f.levels, v];
+        b.classList.toggle('on'); changed();
+      });
+      root.querySelectorAll('[data-attr]').forEach(b => b.onclick = () => {
+        const v = b.dataset.attr; f.attrs = f.attrs.includes(v) ? f.attrs.filter(x => x !== v) : [...f.attrs, v];
+        b.classList.toggle('on'); changed();
+      });
+      root.querySelector('#nkNew').onclick = e => { f.onlyNew = !f.onlyNew; e.target.classList.toggle('on'); changed(); };
+      [['#nkKm', 'maxKm'], ['#nkDur', 'dur'], ['#nkArea', 'area'], ['#nkSeason', 'season'], ['#nkSort', 'sort']].forEach(([id, k]) => root.querySelector(id).onchange = e => { f[k] = e.target.value; changed(); });
+      root.querySelector('#nkReset').onclick = () => { nakeb.filter = { ...emptyFilter(), sort: f.sort }; nakeb.saveFilter(); renderNakeb(); panels.nakeb(); };
+      root.querySelector('#nkConnect')?.addEventListener('click', async () => {
+        const cfg = configFromHash(root.querySelector('#nkLink').value.replace(/^[^#]*/, ''));
+        if (!cfg) return toast('הקישור לא תקין');
+        await nakeb.setConfig(cfg);
+        await saveItem({ id: NAKEB_CFG_ID, kind: 'config', name: 'nakeb', u: nakeb.cfg.u, k: nakeb.cfg.k, geometry: { type: 'Point', coordinates: [0, 0] } });
+        renderNakeb(); await refreshNakeb(true); panels.nakeb();
+      });
+      root.querySelector('#nkRefresh')?.addEventListener('click', () => refreshNakeb(true));
+      root.querySelector('#nkAll')?.addEventListener('click', async e => {
+        const b = e.target; b.disabled = true; b.textContent = 'מוריד…';
+        try { const n = await nakeb.downloadAll(k => b.textContent = `שומר… ${k}`); toast(`${n} מסלולי נקב שמורים במכשיר`); b.textContent = '✓ נשמרו'; }
+        catch { toast('לא הצלחתי להוריד מהבית כרגע'); b.disabled = false; b.textContent = 'שמור את כל המסלולים במכשיר'; }
+      });
+      show();
+    });
+  },
+
   layers() {
     openSheet('layers', 'מפות ושכבות', `
       <div class="group">מפת בסיס</div>
@@ -589,6 +848,7 @@ const panels = {
       <div class="group">שכבות מעל המפה</div>
       ${RASTER_OVERLAYS.map(o => `<label class="row"><input type="checkbox" data-ov="${o.id}" ${settings.overlays.has(o.id) ? 'checked' : ''}>
         <div class="grow"><div class="title">${o.name}</div><div class="sub">${o.sub}</div></div></label>`).join('')}
+      <label class="row"><input type="checkbox" id="nkLayer" ${settings.nakeb ? 'checked' : ''}><div class="grow"><div class="title">🥾 מסלולי נקב</div><div class="sub">סינון לפי קושי ועוד: כפתור 🥾 בצד המפה</div></div></label>
       <label class="row"><input type="checkbox" id="hs" ${settings.hillshade ? 'checked' : ''}><div class="grow"><div class="title">הצללת תבליט</div><div class="sub">מדגיש הרים וערוצים</div></div></label>
       <label class="row"><input type="checkbox" id="t3d" ${settings.terrain ? 'checked' : ''}><div class="grow"><div class="title">תלת־ממד</div><div class="sub">הטה את המפה בשתי אצבעות</div></div></label>`, root => {
       root.querySelectorAll('input[name=base]').forEach(i => i.onchange = () => {
@@ -601,6 +861,7 @@ const panels = {
         map.setLayoutProperty(id, 'visibility', i.checked ? 'visible' : 'none');
         idb.kvSet('overlays', [...settings.overlays]);
       });
+      root.querySelector('#nkLayer').onchange = e => { settings.nakeb = e.target.checked; idb.kvSet('nakebOn', settings.nakeb); if (!settings.nakeb) clearNakebTrack(); renderNakeb(); };
       root.querySelector('#hs').onchange = e => { settings.hillshade = e.target.checked; idb.kvSet('hillshade', settings.hillshade);
         map.setLayoutProperty('hillshade', 'visibility', settings.hillshade ? 'visible' : 'none'); };
       root.querySelector('#t3d').onchange = e => { settings.terrain = e.target.checked; idb.kvSet('terrain', settings.terrain);
@@ -636,6 +897,7 @@ const panels = {
     const maps = await idb.kvGet('routeMaps', {});
     openSheet('library', 'מסלולים מודרכים', `
       <p class="note">מסלול עם תחנות: הקו על המפה, וקטע הקריאה של כל תחנה נפתח לבד כשמגיעים אליה (במרחק ${ARRIVE_M} מ'; בתחנות שמוקמו אוטומטית עד 160 מ', ותחנה עם מיקום משוער נפתחת רק בלחיצה). התוכן פרטי ונטען רק מהדרייב שלך או מקובץ.</p>
+      <div class="btns"><button class="btn primary" id="toNakeb">🥾 מסלולי נקב (${nakeb.rows.length})</button></div>
       ${guide.route ? activeRouteHtml(guide.route, maps) : ''}
       <label class="row"><input type="checkbox" id="autoSpeak" ${guide.autoSpeak ? 'checked' : ''}><div class="grow"><div class="title">🔊 הקראה אוטומטית בהגעה לתחנה</div></div></label>
       <div class="group">שמורים במכשיר (עובדים בלי קליטה)</div>
@@ -659,6 +921,7 @@ const panels = {
       </div>
       <div id="libList"></div>
       <div class="btns"><button class="btn" id="gImport">ייבוא קובץ מסלול מהטלפון</button></div>`, root => {
+      root.querySelector('#toNakeb').onclick = () => panels.nakeb();
       root.querySelector('#autoSpeak').onchange = e => { guide.autoSpeak = e.target.checked; idb.kvSet('autoSpeak', guide.autoSpeak); };
       root.querySelector('#gStop')?.addEventListener('click', async () => { await guide.stop(); panels.library(); });
       root.querySelector('#gReset')?.addEventListener('click', async () => { await guide.resetProgress(); panels.library(); });
@@ -757,6 +1020,10 @@ const panels = {
           if (has(r.title)) results.push({ icon: '📖', name: r.title, sub: 'מסלול מודרך', coord: r.line[0] || r.start || (first && [first.lon, first.lat]), route: r });
           for (const st of r.stations.filter(located)) if (has(st.name)) results.push({ icon: '📖', name: `${st.n} · ${st.name}`, sub: r.title, coord: [st.lon, st.lat] });
         }
+        for (const r of nakeb.rows) {
+          if (has(r.t) || has(r.p)) results.push({ icon: '🥾', name: r.t, sub: `נקב · ${r.l || ''}`, coord: r.lat != null ? [r.lon, r.lat] : null, nakeb: r.id });
+          for (const [lon, lat, title] of r.pois || []) if (has(title)) results.push({ icon: '◆', name: title, sub: `נקב: ${r.t}`, coord: [lon, lat] });
+        }
         for (const f of poiFeatures) if (has(f.properties.name)) results.push({ icon: f.properties.icon || '•', name: f.properties.name, sub: 'על המפה', coord: f.geometry.coordinates });
         results.sort((a, b) => (a.coord && b.coord) ? distance(here(), a.coord) - distance(here(), b.coord) : 0);
         results = results.slice(0, 60);
@@ -845,6 +1112,7 @@ document.querySelectorAll('.toolbar button[data-panel]').forEach(b => b.onclick 
   if (sheetOpen() === b.dataset.panel) closeSheet(); else panels[b.dataset.panel]();
 });
 $('#sheetClose').onclick = closeSheet;
+$('#btnNakeb').onclick = () => { if (sheetOpen() === 'nakeb') closeSheet(); else panels.nakeb(); };
 
 // Library index rows carry the fit and per-confidence station counts (when the index has them).
 function metaNeedsFix(f) {
@@ -892,6 +1160,7 @@ function goTo(r) {
   if (!r) return;
   closeSheet();
   if (r.route) return startRoute(r.route);
+  if (r.nakeb != null) return openNakebHike(r.nakeb);
   if (r.item && r.item.kind === 'track') return map.fitBounds(bboxOf({ type: 'Feature', geometry: r.item.geometry }), { padding: 60 });
   if (r.bbox) {
     const [s, n, w, e] = r.bbox.map(Number);
