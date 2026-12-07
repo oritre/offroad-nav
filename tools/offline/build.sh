@@ -31,7 +31,12 @@ pmtiles extract "https://build.protomaps.com/$KEY" base.pmtiles --region="$HERE/
 pmtiles show base.pmtiles | head -30
 
 # --- 2. Marked trails (OSM route relations), from the Geofabrik extract.
-curl -fsSL -o il.osm.pbf https://download.geofabrik.de/asia/israel-and-palestine-latest.osm.pbf
+for u in https://download.geofabrik.de/asia/israel-and-palestine-latest.osm.pbf \
+         https://download.openstreetmap.fr/extracts/asia/israel_and_palestine-latest.osm.pbf \
+         https://download.openstreetmap.fr/extracts/asia/israel-latest.osm.pbf; do
+  curl -fsSL --retry 3 --retry-delay 10 -o il.osm.pbf "$u" && { echo "OSM extract: $u"; break; } || rm -f il.osm.pbf
+done
+[ -s il.osm.pbf ] || { echo 'no OSM extract reachable'; exit 1; }
 osmium tags-filter il.osm.pbf r/route=hiking,foot,bicycle,mtb -o routes.osm.pbf --overwrite
 OSM_CONFIG_FILE="$HERE/osmconf.ini" ogr2ogr -f GeoJSONSeq routes.geojsonl routes.osm.pbf multilinestrings
 python3 -I "$HERE/trails.py" routes.geojsonl trails.geojsonl
