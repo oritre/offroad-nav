@@ -1,0 +1,31 @@
+{
+  "built": "2026-12-07T20:16:17Z",
+  "protomaps": "20261207.pmtiles",
+  "osm": "2026-12-03T00:38:59Z",
+  "files": {
+    "base": {
+      "size": 148803284,
+      "parts": [
+        "base.pmtiles.000",
+        "base.pmtiles.001",
+        "base.pmtiles.002",
+        "base.pmtiles.003"
+      ],
+      "partSizes": [
+        47185920,
+        47185920,
+        47185920,
+        7245524
+      ]
+    },
+    "trails": {
+      "size": 4678534,
+      "parts": [
+        "trails.pmtiles.000"
+      ],
+      "partSizes": [
+        4678534
+      ]
+    }
+  }
+}
