@@ -127,9 +127,10 @@ export async function ihmFullRoute(id, { idb }) {
       data = { id, title: j.title, desc: j.description || '', lines, difficulty: j.difficulty, type: j.type, km: j.length ? j.length / 1000 : null,
         gain: j.gain, loss: j.loss, website: j.website || '', start: j.start ? [j.start.lng, j.start.lat] : lines[0]?.[0] };
     } else if (rel) {
-      const q = `[out:json][timeout:25];relation(${rel[1]});out tags geom;`;
+      const q = `[out:json][timeout:25];relation(${rel[1]});out geom;`;
       let j;
-      for (const u of ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']) {
+      // Mapeak's own Overpass endpoint first (fast, the one their app uses), then the public servers.
+      for (const u of [`${IHM_SITE}/api/interpreter`, 'https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']) {
         try { const r = await fetch(u, { method: 'POST', body: 'data=' + encodeURIComponent(q), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }); if (r.ok) { j = await r.json(); break; } } catch { /* try the next mirror */ }
       }
       const el = j?.elements?.[0]; if (!el) throw new Error('overpass');
