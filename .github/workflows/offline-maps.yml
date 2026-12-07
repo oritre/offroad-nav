@@ -6,7 +6,9 @@ on:
   schedule:
     - cron: '17 3 1 * *'   # monthly refresh of the OSM data
   push:
-    branches: [main, 'claude/**']
+    branches: [main]
+    paths: ['tools/offline/**', '.github/workflows/offline-maps.yml']
+  pull_request:
     paths: ['tools/offline/**', '.github/workflows/offline-maps.yml']
 permissions:
   contents: write
