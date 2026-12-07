@@ -33,39 +33,166 @@ export function normalizeRoute(raw, fallbackId) {
   };
 }
 
-export function blocksToHtml(blocks) {
-  return blocks.map(([t, text]) => {
+// Text helpers --------------------------------------------------------------
+// Hebrew points/cantillation: a quote with many of them is a Tanakh (or other source) quote.
+const NIQQUD = /[\u0591-\u05C7]/g;
+const isPointed = t => (t.match(NIQQUD) || []).length >= 6 && (t.match(NIQQUD) || []).length / t.replace(/\s/g, '').length > 0.18;
+// Quoted spans: “…”, "…", ״…״ or „…“.
+const QUOTE = /([“"״„])([^“”"״„]{6,}?)([”"״“])/g;
+
+const escText = s => String(s ?? '').replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+// Turns plain paragraph text into HTML: pointed quotes become emphasized verses, "(N)" becomes a tappable station chip,
+// and inline links (from the archive) become real links.
+function richText(text, links, stationNums) {
+  let html = escText(text);
+  html = html.replace(QUOTE, (m, a, body, b) => isPointed(body) ? `<q class="vq">${body}</q>` : m);
+  if (stationNums?.size) {
+    html = html.replace(/\((\d{1,2})\)/g, (m, n) => stationNums.has(Number(n)) ? `<button type="button" class="stref" data-st="${n}" aria-label="תחנה ${n}">${n}</button>` : m);
+  }
+  for (const l of links || []) {
+    if (!l?.t || !l?.href) continue;
+    const t = escText(l.t);
+    const i = html.indexOf(t);
+    if (i >= 0) html = html.slice(0, i) + linkHtml(l.t, l.href, true) + html.slice(i + t.length);
+  }
+  return html;
+}
+
+// A coordinate inside a Waze / Google Maps link, so the app can navigate there by itself too.
+export function linkCoord(href) {
+  try {
+    const u = new URL(href);
+    const ll = u.searchParams.get('ll') || u.searchParams.get('q') || u.searchParams.get('query') || u.searchParams.get('destination') || u.searchParams.get('daddr')
+      || (u.pathname.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) || [])[0]?.slice(1);
+    const m = ll && ll.match(/(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/);
+    if (m) return [Number(m[2]), Number(m[1])];
+  } catch { /* not a URL */ }
+  return null;
+}
+const isWaze = href => /(^|\.)waze\.com$/i.test((() => { try { return new URL(href).hostname; } catch { return ''; } })());
+
+function linkHtml(label, href, inline = false) {
+  const safe = /^https?:/i.test(href) ? href : null;
+  const at = linkCoord(href);
+  if (!safe && !href.startsWith('#')) return esc(label);
+  if (href.startsWith('#')) return `<a class="${inline ? 'inlink' : 'linkbtn'}" href="${esc(href)}" data-jump="${esc(href.slice(1))}">${esc(label)}</a>`;
+  if (inline) return `<a class="inlink" href="${esc(safe)}" target="_blank" rel="noopener">${esc(label)}</a>`;
+  return `<div class="linkrow"><a class="linkbtn" href="${esc(safe)}" target="_blank" rel="noopener">${isWaze(href) ? '🚗 ' : '🔗 '}${esc(label)}</a>`
+    + (at ? `<button type="button" class="linkbtn sec" data-navlat="${at[1]}" data-navlon="${at[0]}">🧭 נווט באפליקציה</button>` : '') + '</div>';
+}
+
+// Block types: h heading, p paragraph, v verse/quote box, d driving directions, a link [a, label, href],
+// s section anchor [s, id, title] (target of "#id" links, e.g. the second part of a route).
+// A p/d block may carry inline links as a third element: [{ t: 'text in the paragraph', href }].
+export function blocksToHtml(blocks, stationNums) {
+  return (blocks || []).map(([t, text, extra]) => {
     if (t === 'h') return `<h3>${esc(text)}</h3>`;
-    if (t === 'v') return `<p class="verse">${esc(text)}</p>`;
-    if (t === 'd') return `<p class="dir">${esc(text)}</p>`;
-    return `<p>${esc(text)}</p>`;
+    if (t === 's') return `<h3 class="section" id="sec-${esc(text)}">${esc(extra || '')}</h3>`;
+    if (t === 'a') return linkHtml(text, extra || '');
+    if (t === 'v') return `<blockquote class="verse">${esc(text).replace(/\n/g, '<br>')}</blockquote>`;
+    const body = richText(text, Array.isArray(extra) ? extra : null, stationNums).replace(/\n+/g, '<br>');
+    if (t === 'd') return `<p class="dir">${body}</p>`;
+    // A whole paragraph that is a pointed quote reads as a verse box.
+    if (isPointed(text) && /^[“"״„]/.test(text.trim())) return `<blockquote class="verse">${body.replace(/<\/?q[^>]*>/g, '')}</blockquote>`;
+    return `<p>${body}</p>`;
   }).join('');
 }
 
-export function blocksToSpeech(blocks) { return blocks.filter(([t]) => t !== 'd').map(([, x]) => x).join('\n'); }
+export function blocksToSpeech(blocks) { return (blocks || []).filter(([t]) => t === 'p' || t === 'v' || t === 'h').map(([, x]) => x).join('\n'); }
 
 // --- reader -----------------------------------------------------------------
+// The reader is a full-screen page on phones: title, previous/next station, text size, read aloud,
+// navigate to the station, and the station text. Android's back button closes it (see ui.js).
 let speakingText = '';
-export function openReader(title, blocks) {
+let readerCtx = null; // { route, n } when showing a station
+export const readerHooks = { navTo: null, onOpen: null, onClose: null };
+const READ_SIZES = [16, 18, 20, 23, 26];
+let readSize = 18;
+idb.kvGet('readSize', 18).then(v => { readSize = v; document.documentElement.style.setProperty('--read-size', readSize + 'px'); });
+export function changeReadSize(dir) {
+  const i = Math.max(0, Math.min(READ_SIZES.length - 1, READ_SIZES.indexOf(readSize) + dir));
+  readSize = READ_SIZES[i < 0 ? 1 : i];
+  document.documentElement.style.setProperty('--read-size', readSize + 'px');
+  idb.kvSet('readSize', readSize);
+}
+
+function showReader(title, html, ctx) {
+  readerCtx = ctx || null;
   $('#readerTitle').textContent = title;
-  $('#readerBody').innerHTML = blocksToHtml(blocks) || '<p class="dir">אין טקסט לתחנה הזו.</p>';
+  $('#readerBody').innerHTML = html;
   $('#readerBody').scrollTop = 0;
+  const r = ctx?.route, i = r ? r.stations.findIndex(s => s.n === ctx.n) : -1;
+  const intro = !!r && ctx.n == null; // the route's opening text: "next" leads to the first station
+  $('#readerPrev').disabled = !(i > 0);
+  $('#readerNext').disabled = !(intro ? r.stations.length : i >= 0 && i < r.stations.length - 1);
+  $('#readerSteps').classList.toggle('hidden', i < 0 && !intro);
+  $('#readerPos').textContent = i >= 0 ? `תחנה ${i + 1} מתוך ${r.stations.length}` : intro ? 'פתיחה' : '';
+  const st = i >= 0 ? r.stations[i] : null;
+  $('#readerNav').classList.toggle('hidden', !(st && located(st)));
+  $('#readerMap').classList.toggle('hidden', !(st && located(st)));
+  const wasHidden = $('#reader').classList.contains('hidden');
   $('#reader').classList.remove('hidden');
+  if (wasHidden) readerHooks.onOpen?.();
+}
+
+export function openReader(title, blocks, ctx) {
+  const nums = ctx?.route ? new Set(ctx.route.stations.map(s => Number(s.n))) : null;
+  showReader(title, blocksToHtml(blocks, nums) || '<p class="dir">אין טקסט לתחנה הזו.</p>', ctx);
   speakingText = blocksToSpeech(blocks);
-  if (guide.autoSpeak) speak(speakingText);
+  if (guide.autoSpeak) speak(speakingText); else speechSynthesis?.cancel();
+}
+export function openStation(route, n) {
+  const s = route?.stations.find(x => String(x.n) === String(n));
+  if (!s) return;
+  openReader(`${s.n} · ${s.name}`, s.blocks, { route, n: s.n });
+}
+export function stepStation(dir) {
+  if (!readerCtx) return;
+  const r = readerCtx.route, i = r.stations.findIndex(s => s.n === readerCtx.n) + dir;
+  if (r.stations[i]) openStation(r, r.stations[i].n);
+}
+export function readerStation() {
+  return readerCtx?.n != null ? readerCtx.route.stations.find(s => s.n === readerCtx.n) : null;
 }
 export function closeReader() {
+  if ($('#reader').classList.contains('hidden')) return;
   $('#reader').classList.add('hidden'); speechSynthesis?.cancel();
+  readerCtx = null;
   if (imageUrl) { URL.revokeObjectURL(imageUrl); imageUrl = null; }
+  readerHooks.onClose?.();
+}
+
+// Taps inside the reader text: station chips, in-page section links, "navigate in the app" buttons.
+document.addEventListener('click', e => {
+  const body = $('#readerBody');
+  if (!body || !body.contains(e.target)) return;
+  const st = e.target.closest('[data-st]');
+  if (st && readerCtx) { e.preventDefault(); return openStation(readerCtx.route, st.dataset.st); }
+  const jump = e.target.closest('[data-jump]');
+  if (jump) {
+    e.preventDefault();
+    const target = body.querySelector(`#sec-${CSS.escape(jump.dataset.jump)}`);
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    else if (readerCtx) jumpToSectionStation(jump.dataset.jump);
+    return;
+  }
+  const nav = e.target.closest('[data-navlat]');
+  if (nav) { e.preventDefault(); readerHooks.navTo?.({ name: nav.closest('.linkrow')?.querySelector('a')?.textContent.replace(/^\W+/, '') || 'נקודת ניווט', coord: [Number(nav.dataset.navlon), Number(nav.dataset.navlat)] }); }
+});
+// A section link whose target is in another station's text opens that station at the section.
+function jumpToSectionStation(id) {
+  const r = readerCtx.route;
+  const s = r.stations.find(x => (x.blocks || []).some(b => b[0] === 's' && b[1] === id));
+  if (!s) return;
+  openStation(r, s.n);
+  requestAnimationFrame(() => $('#readerBody').querySelector(`#sec-${CSS.escape(id)}`)?.scrollIntoView({ block: 'start' }));
 }
 // Shows an image (e.g. the route's drawn map) in the reader; pinch-zoom works inside it.
 let imageUrl = null;
 export function openImage(title, blob) {
   closeReader();
   imageUrl = URL.createObjectURL(blob);
-  $('#readerTitle').textContent = title;
-  $('#readerBody').innerHTML = `<img class="route-map" src="${imageUrl}" alt="">`;
-  $('#reader').classList.remove('hidden');
+  showReader(title, `<img class="route-map" src="${imageUrl}" alt="">`, null);
   speakingText = '';
 }
 export const located = s => s.lat != null && s.lon != null;
@@ -134,7 +261,7 @@ export const guide = {
         this.visited.add(s.n);
         await idb.kvSet(`visited:${this.route.id}`, [...this.visited]);
         navigator.vibrate?.([200, 100, 200]);
-        openReader(`📖 ${s.n} · ${s.name}`, s.blocks);
+        openStation(this.route, s.n);
         this.onUpdate?.();
         break;
       }

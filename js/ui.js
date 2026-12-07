@@ -4,9 +4,31 @@ export { $ };
 
 export const esc = s => String(s ?? '').replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// Android back button: each open overlay (bottom sheet, reading page) adds a history entry, and "back" closes the top one
+// instead of leaving the app.
+const overlays = [];
+let ignorePops = 0;
+export function overlayOpened(name, close) {
+  if (overlays.some(o => o.name === name)) return;
+  overlays.push({ name, close });
+  history.pushState({ overlay: name }, '');
+}
+export function overlayClosed(name) {
+  const i = overlays.findIndex(o => o.name === name);
+  if (i < 0) return;
+  overlays.splice(i, 1);
+  ignorePops++; history.back();
+}
+window.addEventListener('popstate', () => {
+  if (ignorePops) { ignorePops--; return; }
+  const o = overlays.pop();
+  o?.close();
+});
+
 let current = null;
 export function openSheet(name, title, html, onMount) {
   current = name;
+  overlayOpened('sheet', closeSheet);
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
   $('#sheet').classList.remove('hidden');
@@ -15,6 +37,7 @@ export function openSheet(name, title, html, onMount) {
 }
 export function closeSheet() {
   current = null;
+  overlayClosed('sheet');
   $('#sheet').classList.add('hidden');
   document.querySelectorAll('.toolbar button[data-panel]').forEach(b => b.classList.remove('on'));
 }
