@@ -62,7 +62,7 @@ cat "$OUT/maps/manifest.json"
 # --- 4. Glyphs (Hebrew, Latin, Arabic ranges) and sprites.
 gh release download v2.0 -R openmaptiles/fonts -p 'v2.0.zip' -O fonts.zip --clobber
 unzip -q -o fonts.zip -d fonts
-RANGES="0-255 256-511 1280-1535 1536-1791 8192-8447 64256-64511 64512-64767 64768-65023 65024-65279"
+RANGES="0-255 256-511 512-767 768-1023 1280-1535 1536-1791 7680-7935 7936-8191 8192-8447 8448-8703 64256-64511 64512-64767 64768-65023 65024-65279"
 copy_font() { # <source fontstack> <name the style asks for>
   mkdir -p "$OUT/fonts/$2"
   for r in $RANGES; do [ -f "fonts/$1/$r.pbf" ] && cp "fonts/$1/$r.pbf" "$OUT/fonts/$2/"; done; }

@@ -57,7 +57,7 @@ const pmProtocol = new pmtiles.Protocol();
 maplibregl.addProtocol('pmtiles', pmProtocol.tile);
 const pmSources = { base: new PartsSource('base', idb), trails: new PartsSource('trails', idb) };
 for (const src of Object.values(pmSources)) pmProtocol.add(new pmtiles.PMTiles(src));
-try { maplibregl.setRTLTextPlugin('./vendor/mapbox-gl-rtl-text.js', true); } catch { /* already set */ }
+try { maplibregl.setRTLTextPlugin(new URL('../vendor/mapbox-gl-rtl-text.js', import.meta.url).href, true); } catch { /* already set */ }
 const OSM_ATTR = '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · <a href="https://protomaps.com">Protomaps</a>';
 const TRAIL_COLORS = { red: '#e03a2f', blue: '#1f6fd6', green: '#2e9b3c', black: '#222', orange: '#f08a00', yellow: '#e9c400', purple: '#8e3fc0', white: '#9e9e9e', brown: '#8a5a2b', gray: '#777', grey: '#777' };
 let vectorLayerIds = [], styleExtrasSet = false;

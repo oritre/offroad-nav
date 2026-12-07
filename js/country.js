@@ -15,7 +15,7 @@ export const COUNTRY_CACHE = 'country-maps';
 export const GLYPHS = `${MAPS_BASE}fonts/{fontstack}/{range}.pbf`;
 export const SPRITE = `${MAPS_BASE}sprites/light`;
 const FONTS = ['Noto Sans Regular', 'Noto Sans Medium', 'Noto Sans Italic'];
-const RANGES = ['0-255', '256-511', '1280-1535', '1536-1791', '8192-8447', '64256-64511', '64512-64767', '64768-65023', '65024-65279'];
+const RANGES = ['0-255', '256-511', '512-767', '768-1023', '1280-1535', '1536-1791', '7680-7935', '7936-8191', '8192-8447', '8448-8703', '64256-64511', '64512-64767', '64768-65023', '65024-65279'];
 export const DEM_MAX_Z = 12;
 const DEM_AVG_BYTES = 38000; // measured average of Terrarium tiles over the country
 
@@ -104,7 +104,7 @@ export class PartsSource {
     if (b) this.blobs.set(i, b);
     return b;
   }
-  async getBytes(offset, length, signal) {
+  async getBytes(offset, length) {
     const info = await this.info();
     const { f, starts } = info;
     const chunks = [];
@@ -118,7 +118,7 @@ export class PartsSource {
       if (blob) chunks.push(await blob.slice(inPart, inPart + take).arrayBuffer());
       else {
         const r = await fetch(`${MAPS_BASE}maps/${f.parts[i]}?v=${encodeURIComponent(info.built)}`,
-          { headers: { Range: `bytes=${inPart}-${inPart + take - 1}` }, signal });
+          { headers: { Range: `bytes=${inPart}-${inPart + take - 1}` } }); // no abort signal: an aborted directory read would stay cached as failed
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         let buf = await r.arrayBuffer();
         if (r.status === 200) buf = buf.slice(inPart, inPart + take); // server ignored the range

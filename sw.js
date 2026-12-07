@@ -62,7 +62,13 @@ self.addEventListener('fetch', e => {
 
   // Labels and icons of the whole-country vector map (the map parts themselves are read by the page, see country.js).
   if (url.hostname === 'raw.githubusercontent.com' && /^\/oritre\/offroad-nav\/offline-maps\/(fonts|sprites)\//.test(url.pathname)) {
-    e.respondWith(caches.open(RUNTIME).then(async c => (await c.match(req.url)) || fetch(req).then(r => { if (r.ok) c.put(req.url, r.clone()); return r; })));
+    // A missing glyph range (404 or no signal) would fail the whole map tile, so answer it with an empty glyph set.
+    const font = url.pathname.includes('/fonts/');
+    const empty = () => new Response(new Uint8Array(0), { headers: { 'Content-Type': 'application/x-protobuf' } });
+    e.respondWith(caches.open(RUNTIME).then(async c => (await c.match(req.url)) || fetch(req).then(r => {
+      if (r.ok) { c.put(req.url, r.clone()); return r; }
+      return font ? empty() : r;
+    }, err => { if (font) return empty(); throw err; })));
     return;
   }
 
