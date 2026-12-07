@@ -9,6 +9,7 @@ import { applyEdits, editId, needsFix } from './routeEdit.js';
 import { listDriveRoutes, getDriveRoute, getDriveImage, DRIVE_FOLDER } from './drive.js';
 import { $, esc, openSheet, closeSheet, sheetOpen, toast, swatches, bindSwatches } from './ui.js';
 import { IHM, IHM_SITE, IHM_POINT_LAYERS, IHM_ROUTE_LAYERS, ihmCat, ihmDiff, ihmId, ihmName, ihmDesc, ihmLink, osmLink, ihmFullRoute, ihmSearch, addIhmLayers, setIhmVisible } from './ihm.js';
+import { PartsSource, GLYPHS, SPRITE, BLOCKED, getManifest, savedState, downloadLayer, deleteLayer, downloadDem, deleteDem, demEstimate, demTileCount, DEM_MAX_Z, storageInfo, fmtMB, COUNTRY_BOUNDS } from './country.js';
 import { nakeb, LEVELS, ATTRS, DURATIONS, SEASONS, NEW_DAYS, NAKEB_SITE, levelColor, configFromHash, addNakebIcons, emptyFilter } from './nakeb.js';
 
 const ISRAEL = [35.0, 31.6];
@@ -22,6 +23,7 @@ const settings = {
   nakeb: await idb.kvGet('nakebOn', true),
   ihmPoints: await idb.kvGet('ihmPoints', true),
   ihmRoutes: await idb.kvGet('ihmRoutes', true),
+  osmTrails: await idb.kvGet('osmTrails', false),
 };
 await nakeb.load();
 // Nakeb state (declared up here: the map's load handler and the sync callback can run before the rest of the module).
@@ -33,11 +35,11 @@ let editor = null;
 
 // ---------------------------------------------------------------- map
 const sources = {}, layers = [];
-for (const b of [...BASEMAPS, ...RASTER_OVERLAYS]) {
+for (const b of [...BASEMAPS.filter(x => !x.vector), ...RASTER_OVERLAYS]) {
   sources[b.id] = { type: 'raster', tiles: b.tiles, tileSize: 256, maxzoom: b.maxzoom, attribution: b.attribution };
 }
 sources.dem = { type: 'raster-dem', tiles: DEM.tiles, encoding: DEM.encoding, tileSize: DEM.tileSize, maxzoom: DEM.maxzoom, attribution: DEM.attribution };
-for (const b of BASEMAPS) layers.push({ id: b.id, type: 'raster', source: b.id, layout: { visibility: b.id === settings.base ? 'visible' : 'none' } });
+for (const b of BASEMAPS.filter(x => !x.vector)) layers.push({ id: b.id, type: 'raster', source: b.id, layout: { visibility: b.id === settings.base ? 'visible' : 'none' } });
 layers.push({ id: 'hillshade', type: 'hillshade', source: 'dem', layout: { visibility: settings.hillshade ? 'visible' : 'none' },
   paint: { 'hillshade-exaggeration': 0.35, 'hillshade-shadow-color': '#3b3424' } });
 for (const o of RASTER_OVERLAYS) layers.push({ id: o.id, type: 'raster', source: o.id, paint: { 'raster-opacity': o.opacity },
@@ -48,6 +50,68 @@ const map = new maplibregl.Map({
   style: { version: 8, sources, layers }, dragRotate: true, pitchWithRotate: true,
 });
 map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
+
+// ---------------------------------------------------------------- whole-country vector maps (see country.js)
+// OSM vector basemap + marked trails, read from PMTiles parts (on the device after download, else online).
+const pmProtocol = new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles', pmProtocol.tile);
+const pmSources = { base: new PartsSource('base', idb), trails: new PartsSource('trails', idb) };
+for (const src of Object.values(pmSources)) pmProtocol.add(new pmtiles.PMTiles(src));
+try { maplibregl.setRTLTextPlugin(new URL('../vendor/mapbox-gl-rtl-text.js', import.meta.url).href, true); } catch { /* already set */ }
+const OSM_ATTR = '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · <a href="https://protomaps.com">Protomaps</a>';
+const TRAIL_COLORS = { red: '#e03a2f', blue: '#1f6fd6', green: '#2e9b3c', black: '#222', orange: '#f08a00', yellow: '#e9c400', purple: '#8e3fc0', white: '#9e9e9e', brown: '#8a5a2b', gray: '#777', grey: '#777' };
+let vectorLayerIds = [], styleExtrasSet = false;
+function setStyleExtras() {
+  if (styleExtrasSet) return; styleExtrasSet = true;
+  map.setGlyphs(GLYPHS);
+  map.setSprite(SPRITE);
+}
+// Adds the vector basemap (once), under the hillshade and every overlay.
+function ensureVectorBase() {
+  if (map.getSource('osmv')) return;
+  setStyleExtras();
+  map.addSource('osmv', { type: 'vector', url: `pmtiles://${pmSources.base.getKey()}`, attribution: OSM_ATTR });
+  const vis = settings.base === 'osmv' ? 'visible' : 'none';
+  const pm = basemaps.layers('osmv', basemaps.namedFlavor('light'), { lang: 'he' }).map(l => {
+    l = { ...l, id: `pm-${l.id}`, layout: { ...(l.layout || {}), visibility: vis } };
+    if (l.layout['text-font']) l.layout['text-font'] = Array.isArray(l.layout['text-font']) ? l.layout['text-font'] : ['Noto Sans Regular'];
+    return l;
+  });
+  // Off-road extras: dirt tracks and footpaths from zoom 11, which the stock style only shows from 14.
+  const iTrack = pm.findIndex(l => l.id === 'pm-roads_other');
+  pm.splice(iTrack + 1, 0,
+    { id: 'pm-x-tracks', type: 'line', source: 'osmv', 'source-layer': 'roads', minzoom: 11, layout: { visibility: vis, 'line-cap': 'round' },
+      filter: ['all', ['!', ['has', 'is_tunnel']], ['==', ['get', 'kind_detail'], 'track']],
+      paint: { 'line-color': '#9a6a3a', 'line-width': ['interpolate', ['linear'], ['zoom'], 11, 0.8, 15, 2.2, 18, 4], 'line-dasharray': [3, 1.5] } },
+    { id: 'pm-x-paths', type: 'line', source: 'osmv', 'source-layer': 'roads', minzoom: 12, layout: { visibility: vis, 'line-cap': 'round' },
+      filter: ['all', ['!', ['has', 'is_tunnel']], ['==', ['get', 'kind'], 'path'], ['!=', ['get', 'kind_detail'], 'track']],
+      paint: { 'line-color': '#b4462f', 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 0.6, 16, 1.8], 'line-dasharray': [1.5, 1.5] } });
+  for (const l of pm) map.addLayer(l, 'hillshade');
+  vectorLayerIds = pm.map(l => l.id);
+}
+function setVectorBaseVisible(on) {
+  if (on) ensureVectorBase();
+  for (const id of vectorLayerIds) map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+}
+// Marked trails overlay (OSM route relations), coloured like the trail marks.
+function ensureTrails() {
+  if (map.getSource('osmtrails')) return;
+  setStyleExtras();
+  map.addSource('osmtrails', { type: 'vector', url: `pmtiles://${pmSources.trails.getKey()}`, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' });
+  const color = ['match', ['get', 'c'], ...Object.entries(TRAIL_COLORS).flat(), ['case', ['==', ['slice', ['coalesce', ['get', 'c'], ''], 0, 1], '#'], ['get', 'c'], ['match', ['get', 't'], ['bicycle', 'mtb'], '#7b1fa2', '#c2185b']]];
+  const before = map.getLayer('guide-drive') ? 'guide-drive' : undefined;
+  map.addLayer({ id: 'osmtrails-casing', type: 'line', source: 'osmtrails', 'source-layer': 'trails', layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': '#fff', 'line-opacity': 0.85, 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 2, 14, 5.5, 17, 8] } }, before);
+  map.addLayer({ id: 'osmtrails-line', type: 'line', source: 'osmtrails', 'source-layer': 'trails', layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': color, 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 1, 14, 3, 17, 5] } }, before);
+  map.addLayer({ id: 'osmtrails-label', type: 'symbol', source: 'osmtrails', 'source-layer': 'trails', minzoom: 13,
+    layout: { 'symbol-placement': 'line', 'text-field': ['coalesce', ['get', 'n'], ['get', 'r'], ''], 'text-font': ['Noto Sans Regular'], 'text-size': 12 },
+    paint: { 'text-color': '#333', 'text-halo-color': '#fff', 'text-halo-width': 1.5 } }, before);
+}
+function setTrailsVisible(on) {
+  if (on) ensureTrails();
+  for (const id of ['osmtrails-casing', 'osmtrails-line', 'osmtrails-label']) if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+}
 map.on('moveend', () => idb.kvSet('view', { center: map.getCenter().toArray(), zoom: map.getZoom() }));
 
 const empty = () => ({ type: 'FeatureCollection', features: [] });
@@ -95,6 +159,8 @@ map.on('load', () => {
 
   // Israel Hiking Map (Mapeak) routes and points: lines under my own lines, pins under the Nakeb tags.
   addIhmLayers(map, { points: settings.ihmPoints, routes: settings.ihmRoutes, before: 'mine-lines' });
+  if (settings.base === 'osmv') setVectorBaseVisible(true);
+  if (settings.osmTrails) setTrailsVisible(true);
 
   map.addLayer({ id: 'nakeb-pois', type: 'symbol', source: 'nakebpois', minzoom: 12,
     layout: { 'icon-image': 'nakeb-poi', 'icon-allow-overlap': true } });
@@ -966,11 +1032,13 @@ const panels = {
       <div class="group">שכבות מעל המפה</div>
       ${RASTER_OVERLAYS.map(o => `<label class="row"><input type="checkbox" data-ov="${o.id}" ${settings.overlays.has(o.id) ? 'checked' : ''}>
         <div class="grow"><div class="title">${o.name}</div><div class="sub">${o.sub}</div></div></label>`).join('')}
+      <label class="row"><input type="checkbox" id="osmTr" ${settings.osmTrails ? 'checked' : ''}><div class="grow"><div class="title">שבילים מסומנים בצבעי הסימון (OSM, כל הארץ)</div><div class="sub">אדום, כחול, ירוק, שחור ושביל ישראל. אחרי הורדה ב"עוד" עובד בלי קליטה</div></div></label>
       <label class="row"><input type="checkbox" id="nkLayer" ${settings.nakeb ? 'checked' : ''}><div class="grow"><div class="title">🥾 מסלולי נקב</div><div class="sub">סינון לפי קושי ועוד: כפתור 🥾 בצד המפה</div></div></label>
       <label class="row"><input type="checkbox" id="hs" ${settings.hillshade ? 'checked' : ''}><div class="grow"><div class="title">הצללת תבליט</div><div class="sub">מדגיש הרים וערוצים</div></div></label>
       <label class="row"><input type="checkbox" id="t3d" ${settings.terrain ? 'checked' : ''}><div class="grow"><div class="title">תלת־ממד</div><div class="sub">הטה את המפה בשתי אצבעות</div></div></label>`, root => {
       root.querySelectorAll('input[name=base]').forEach(i => i.onchange = () => {
-        for (const b of BASEMAPS) map.setLayoutProperty(b.id, 'visibility', b.id === i.value ? 'visible' : 'none');
+        for (const b of BASEMAPS) if (!b.vector) map.setLayoutProperty(b.id, 'visibility', b.id === i.value ? 'visible' : 'none');
+        setVectorBaseVisible(i.value === 'osmv');
         settings.base = i.value; idb.kvSet('base', i.value);
       });
       root.querySelectorAll('[data-ov]').forEach(i => i.onchange = () => {
@@ -979,6 +1047,7 @@ const panels = {
         map.setLayoutProperty(id, 'visibility', i.checked ? 'visible' : 'none');
         idb.kvSet('overlays', [...settings.overlays]);
       });
+      root.querySelector('#osmTr').onchange = e => { settings.osmTrails = e.target.checked; idb.kvSet('osmTrails', settings.osmTrails); setTrailsVisible(settings.osmTrails); };
       root.querySelector('#nkLayer').onchange = e => { settings.nakeb = e.target.checked; idb.kvSet('nakebOn', settings.nakeb); if (!settings.nakeb) clearNakebTrack(); renderNakeb(); };
       root.querySelector('#hs').onchange = e => { settings.hillshade = e.target.checked; idb.kvSet('hillshade', settings.hillshade);
         map.setLayoutProperty('hillshade', 'visibility', settings.hillshade ? 'visible' : 'none'); };
@@ -1205,9 +1274,11 @@ const panels = {
     const base = BASEMAPS.find(x => x.id === settings.base);
     const n = countTiles(b, z, zMax);
     openSheet('more', 'עוד', `
-      <div class="group">מפות בלי קליטה</div>
+      <div class="group">כל ארץ ישראל בלי קליטה</div>
+      <div id="country"><p class="note">בודק…</p></div>
+      <div class="group">מפות בלי קליטה: האזור שעל המסך</div>
       <p class="note">מוריד את האזור שעל המסך, מזום ${z} עד ${zMax}, של "${base.name}"${settings.hillshade || settings.terrain ? ' ונתוני גובה' : ''}. בערך ${n} אריחים.
-        ${base.offline ? '' : '<br><b>המפה הזו לא מאפשרת הורדה. בחר מפת טיולים, טופוגרפית או תצלום אוויר.</b>'}</p>
+        ${base.vector ? '<br><b>המפה הזו יורדת בשלמותה למעלה ("כל ארץ ישראל").</b>' : base.offline ? '' : '<br><b>המפה הזו לא מאפשרת הורדה. בחר מפת טיולים, טופוגרפית או תצלום אוויר.</b>'}</p>
       <div class="btns"><button class="btn primary" id="dl" ${base.offline && n <= MAX_TILES ? '' : 'disabled'}>הורד את האזור</button><button class="btn" id="clr">מחק מפות שמורות</button></div>
       ${n > MAX_TILES ? `<p class="note">האזור גדול מדי (${n} אריחים, מקסימום ${MAX_TILES}). התקרב קצת.</p>` : ''}
       <p class="note" id="dlProg">שמורים: ${st.tiles} אריחים${st.bytes ? ` · ${(st.bytes / 1048576).toFixed(0)} MB` : ''}</p>
@@ -1226,12 +1297,79 @@ const panels = {
         toast(r.failed ? `הורדה הסתיימה, ${r.failed} אריחים נכשלו` : 'האזור נשמר לשימוש בלי קליטה');
         if (sheetOpen() === 'more') panels.more();
       };
-      root.querySelector('#clr').onclick = async () => { if (confirm('למחוק את כל המפות השמורות?')) { await clearTiles(); panels.more(); } };
+      root.querySelector('#clr').onclick = async () => { if (confirm('למחוק את המפות השמורות לפי אזור (כולל הגבהים)?')) { await clearTiles(); await deleteDem(idb); panels.more(); } };
+      renderCountry(root.querySelector('#country'));
       root.querySelector('#si')?.addEventListener('click', () => sync.signIn());
       root.querySelector('#so')?.addEventListener('click', async () => { await sync.signOut(); panels.more(); });
     });
   },
 };
+
+// ---------------------------------------------------------------- whole-country download section
+// One download at a time; it keeps running when the sheet is closed, and the section shows its progress when reopened.
+let countryJob = null; // { name, text, ctl }
+const COUNTRY_LAYERS = [
+  { id: 'base', icon: '🗺️', name: 'OpenStreetMap לא מקוונת', sub: 'מפה וקטורית מלאה: כבישים, דרכי עפר, שבילים, יישובים ושמות בעברית. עד זום 15, חדה גם בזום גבוה יותר.' },
+  { id: 'trails', icon: '🥾', name: 'שבילים מסומנים בצבעי הסימון', sub: 'כל השבילים המסומנים ומסלולי האופניים של OSM, בצבע הסימון.' },
+  { id: 'dem', icon: '⛰️', name: 'גבהים: הצללת תבליט ותלת־ממד', sub: `Terrain Tiles של AWS (S3), עד זום ${DEM_MAX_Z}. גם לפרופיל גובה של מסלולים.` },
+];
+async function renderCountry(el) {
+  if (!el?.isConnected) return;
+  const [m, saved, st] = await Promise.all([getManifest(idb), savedState(idb), storageInfo()]);
+  const size = id => id === 'dem' ? (saved.dem?.size || demEstimate()) : m?.files?.[id]?.size;
+  const fresh = id => id === 'dem' || !saved[id]?.done || !m || saved[id].built === m.built;
+  const total = COUNTRY_LAYERS.reduce((a, l) => a + (saved[l.id]?.done ? 0 : size(l.id) || 0), 0);
+  const day = t => t ? new Date(t).toLocaleDateString('he-IL') : '';
+  el.innerHTML = `
+    <p class="note">כל הארץ, כולל יהודה ושומרון, הגולן ועזה. מומלץ להוריד ב-Wi-Fi. אחרי ההורדה הכל עובד בלי קליטה.${m ? ` נתוני המפה מ-${day(m.built)}.` : ''}</p>
+    ${COUNTRY_LAYERS.map(l => {
+      const sv = saved[l.id], busy = countryJob?.name === l.id, sz = size(l.id);
+      const status = busy ? countryJob.text : sv?.done ? `✓ שמור במכשיר · ${fmtMB(sv.size || sz || 0)}${fresh(l.id) ? '' : ' · יש עדכון'}` : sv && l.id !== 'dem' ? 'הורדה חלקית: לחץ "המשך"' : sz ? `גודל הורדה: ${l.id === 'dem' ? 'כ-' : ''}${fmtMB(sz)}` : 'הקובץ עוד לא מוכן בשרת';
+      return `<div class="row"><span>${l.icon}</span><div class="grow"><div class="title">${l.name}</div><div class="sub">${l.sub}</div><div class="sub" data-cstat="${l.id}"><b>${status}</b></div></div>
+        ${busy ? '<button class="btn" data-cstop="1">עצור</button>' : sv?.done ? `${fresh(l.id) ? '' : `<button class="btn primary" data-cdl="${l.id}">עדכן</button>`}<button class="btn" data-cdel="${l.id}">מחק</button>`
+          : `<button class="btn primary" data-cdl="${l.id}" ${sz && !countryJob ? '' : 'disabled'}>${sv ? 'המשך' : 'הורד'}</button>`}</div>`;
+    }).join('')}
+    ${total && !countryJob ? `<div class="btns"><button class="btn primary" id="cAll">הורד הכל (${fmtMB(total)})</button></div>` : ''}
+    ${st ? `<p class="note">אחסון האפליקציה בטלפון: ${fmtMB(st.usage)} בשימוש, עד ${fmtMB(st.quota)} זמינים${st.persisted ? ' · שמור קבוע (הדפדפן לא ימחק)' : ''}.</p>` : ''}
+    <details class="stations"><summary>מפות שאי אפשר להוריד לכל הארץ (${BLOCKED.length})</summary>
+      ${BLOCKED.map(b => `<div class="row"><div class="grow"><div class="title">${esc(b.name)}</div><div class="sub">${esc(b.why)}</div></div></div>`).join('')}
+    </details>`;
+  el.querySelectorAll('[data-cdl]').forEach(b => b.onclick = () => runCountry([b.dataset.cdl], el));
+  el.querySelector('#cAll')?.addEventListener('click', () => runCountry(COUNTRY_LAYERS.map(l => l.id).filter(id => !saved[id]?.done && size(id)), el));
+  el.querySelector('[data-cstop]')?.addEventListener('click', () => countryJob?.ctl.abort());
+  el.querySelectorAll('[data-cdel]').forEach(b => b.onclick = async () => {
+    const l = COUNTRY_LAYERS.find(x => x.id === b.dataset.cdel);
+    if (!confirm(`למחוק מהטלפון את "${l.name}"?`)) return;
+    if (l.id === 'dem') await deleteDem(idb); else { await deleteLayer(l.id, idb); pmSources[l.id].reset(); }
+    renderCountry(el);
+  });
+}
+async function runCountry(ids, el) {
+  if (countryJob) return;
+  const ctl = new AbortController();
+  const show = (name, text) => {
+    countryJob = { name, text, ctl };
+    const s = document.querySelector(`[data-cstat="${name}"]`);
+    if (s) s.innerHTML = `<b>${text}</b>`; else toast(text, 3000);
+  };
+  try {
+    for (const id of ids) {
+      show(id, 'מתחיל…'); renderCountry(document.getElementById('country'));
+      if (id === 'dem') {
+        await downloadDem(idb, (d, t, f) => show(id, `מוריד… ${Math.round(d / t * 100)}% (${d}/${demTileCount()} אריחים${f ? `, ${f} נכשלו` : ''})`), ctl.signal);
+      } else {
+        await downloadLayer(id, idb, (d, t) => show(id, `מוריד… ${Math.round(d / t * 100)}% (${fmtMB(d)} מתוך ${fmtMB(t)})`), ctl.signal);
+        pmSources[id].reset();
+      }
+    }
+    toast('ההורדה הסתיימה. המפות שמורות בטלפון ועובדות בלי קליטה.', 5000);
+  } catch (e) {
+    toast(ctl.signal.aborted ? 'ההורדה נעצרה. אפשר להמשיך מאותה נקודה.' : `ההורדה נכשלה: ${e.message || e}. אפשר להמשיך מאותה נקודה.`, 5000);
+  } finally {
+    countryJob = null;
+    renderCountry(document.getElementById('country'));
+  }
+}
 
 document.querySelectorAll('.toolbar button[data-panel]').forEach(b => b.onclick = () => {
   if (sheetOpen() === b.dataset.panel) closeSheet(); else panels[b.dataset.panel]();
@@ -1268,13 +1406,14 @@ async function downloadRouteMaps(route) {
   const lons = pts.map(p => p[0]), lats = pts.map(p => p[1]), pad = 0.01;
   const b = new maplibregl.LngLatBounds([Math.min(...lons) - pad, Math.min(...lats) - pad], [Math.max(...lons) + pad, Math.max(...lats) + pad]);
   let base = BASEMAPS.find(x => x.id === settings.base);
-  if (!base?.offline) base = BASEMAPS.find(x => x.offline);
-  const srcs = [base, ...RASTER_OVERLAYS.filter(o => settings.overlays.has(o.id) && o.offline), ...ihmOfflineSources()];
+  if (base?.vector && (await savedState(idb)).base?.done) base = null; // the whole-country vector map is already on the device
+  else if (!base?.offline) base = BASEMAPS.find(x => x.offline);
+  const srcs = [...(base ? [base] : []), ...RASTER_OVERLAYS.filter(o => settings.overlays.has(o.id) && o.offline), ...ihmOfflineSources()];
   if (settings.hillshade || settings.terrain) srcs.push({ ...DEM, maxzoom: Math.min(DEM.maxzoom, 12) });
   let zMax = 16;
   while (zMax > 12 && countTiles(b, 8, zMax) * srcs.length > MAX_TILES) zMax--;
   const r = await downloadArea(srcs, b, 8, zMax, (d, t) => toast(`מוריד מפות למסלול… ${d}/${t}`, 4000));
-  const maps = await idb.kvGet('routeMaps', {}); maps[route.id] = { at: Date.now(), zMax, base: base.id, failed: r.failed };
+  const maps = await idb.kvGet('routeMaps', {}); maps[route.id] = { at: Date.now(), zMax, base: base?.id || 'osmv', failed: r.failed };
   await idb.kvSet('routeMaps', maps);
   toast(r.failed ? `המפות נשמרו, ${r.failed} אריחים נכשלו (נסה שוב עם קליטה)` : `המסלול והמפות שמורים (עד זום ${zMax}). עובד בלי קליטה.`, 4000);
   if (sheetOpen() === 'library') panels.library();

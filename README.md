@@ -40,3 +40,14 @@ python3 -m http.server 8080
 
 ## Israel Hiking Map (Mapeak)
 שכבות "מסלולי טיול" ו"נקודות עניין" בלשונית מידע מציגות את מה שמופיע באפליקציה של Israel Hiking Map (היום Mapeak): שבילים מסומנים, מסלולים שמשתמשים שיתפו בפומבי, ונקודות עניין עם תיאור ותמונה. המידע נטען כמו במפה שלהם, מהאריחים הווקטוריים הציבוריים `https://mapeak.com/vector/data/global_points/{z}/{x}/{y}.mvt` (זום 10–14) לפי האזור שעל המסך. לחיצה על מסלול טוענת את הקו המלא (מסלול משותף: `/api/urls/<id>`; שביל מסומן: Overpass) ושומרת אותו במכשיר. רישיון: אריחים © Mapeak CC BY-NC-SA 3.0, נתונים © OpenStreetMap ODbL (ראו mapeak.com/attribution). שימוש אישי לא מסחרי, עם ייחוס, בלי הורדה גורפת.
+
+## כל ארץ ישראל בלי קליטה
+ב"עוד" > "כל ארץ ישראל בלי קליטה" מורידים בלחיצה את כל הארץ (כולל יהודה ושומרון, הגולן ועזה), עם הגודל לפני ההורדה:
+| שכבה | מקור | גודל בערך |
+|---|---|---|
+| OpenStreetMap לא מקוונת (מפה וקטורית, עד זום 15, שמות בעברית) | Protomaps basemap (ODbL), חתוך לגבולות הארץ | 150 MB |
+| שבילים מסומנים בצבעי הסימון | OSM route relations (ODbL) | 5 MB |
+| גבהים להצללה ותלת־ממד, עד זום 12 | AWS Terrain Tiles (S3, open data) | 30 MB |
+
+הקבצים נבנים אוטומטית ב-GitHub Actions (`.github/workflows/offline-maps.yml`, `tools/offline/`) פעם בחודש, ונדחפים לענף `offline-maps` בלי היסטוריה. האפליקציה מורידה אותם מ-raw.githubusercontent.com לאחסון של הדפדפן (Cache Storage) ומבקשת אחסון קבוע.
+מפות שהשרתים שלהן אוסרים הורדה גורפת (OSM הרגילה, Israel Hiking Map, OpenTopoMap, CyclOSM, Esri, Waymarked Trails) נשארות עם הורדה לפי אזור, והסיבה מוצגת באפליקציה.

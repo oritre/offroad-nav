@@ -35,6 +35,10 @@ export const BASEMAPS = [
     attribution: '<a href="https://www.cyclosm.org">CyclOSM</a> · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
   },
   {
+    id: 'osmv', vector: true, offline: false, name: 'OpenStreetMap לא מקוונת (כל הארץ)', sub: 'מפה וקטורית עם דרכי עפר ושבילים. מורידים פעם אחת ב"עוד" ועובדת בלי קליטה',
+    attribution: '© OpenStreetMap contributors · Protomaps',
+  },
+  {
     id: 'osm', name: 'OpenStreetMap', sub: 'המפה הבסיסית (בלי הורדה לשימוש לא מקוון)',
     tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], maxzoom: 19, offline: false,
     attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -62,6 +66,6 @@ export const DEM = {
 };
 
 export function tileHosts() {
-  const all = [...BASEMAPS, ...RASTER_OVERLAYS, DEM];
+  const all = [...BASEMAPS.filter(b => !b.vector), ...RASTER_OVERLAYS, DEM];
   return [...new Set(all.flatMap(s => s.tiles.map(t => new URL(t.replace(/\{[^}]+\}/g, '0')).host)))];
 }
