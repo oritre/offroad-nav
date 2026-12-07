@@ -15,7 +15,7 @@ export function countTiles(bounds, zMin, zMax) {
 }
 
 function* tileUrls(source, bounds, zMin, zMax) {
-  for (let z = zMin; z <= Math.min(zMax, source.maxzoom); z++) {
+  for (let z = Math.max(zMin, source.minzoom || 0); z <= Math.min(zMax, source.maxzoom); z++) {
     const [x0, y0] = lonLatToTile(bounds.getWest(), bounds.getNorth(), z);
     const [x1, y1] = lonLatToTile(bounds.getEast(), bounds.getSouth(), z);
     for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {

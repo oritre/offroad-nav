@@ -8,6 +8,7 @@ import { guide, openReader, openImage, closeReader, toggleSpeak, normalizeRoute,
 import { applyEdits, editId, needsFix } from './routeEdit.js';
 import { listDriveRoutes, getDriveRoute, getDriveImage, DRIVE_FOLDER } from './drive.js';
 import { $, esc, openSheet, closeSheet, sheetOpen, toast, swatches, bindSwatches } from './ui.js';
+import { IHM, IHM_SITE, IHM_POINT_LAYERS, IHM_ROUTE_LAYERS, ihmCat, ihmDiff, ihmId, ihmName, ihmDesc, ihmLink, osmLink, ihmFullRoute, ihmSearch, addIhmLayers, setIhmVisible } from './ihm.js';
 import { nakeb, LEVELS, ATTRS, DURATIONS, SEASONS, NEW_DAYS, NAKEB_SITE, levelColor, configFromHash, addNakebIcons, emptyFilter } from './nakeb.js';
 
 const ISRAEL = [35.0, 31.6];
@@ -19,6 +20,8 @@ const settings = {
   hillshade: await idb.kvGet('hillshade', false),
   terrain: await idb.kvGet('terrain', false),
   nakeb: await idb.kvGet('nakebOn', true),
+  ihmPoints: await idb.kvGet('ihmPoints', true),
+  ihmRoutes: await idb.kvGet('ihmRoutes', true),
 };
 await nakeb.load();
 // Nakeb state (declared up here: the map's load handler and the sync callback can run before the rest of the module).
@@ -90,6 +93,9 @@ map.on('load', () => {
   map.addLayer({ id: 'mine-points', type: 'circle', source: 'mine', filter: ['==', ['geometry-type'], 'Point'],
     paint: { 'circle-radius': 8, 'circle-color': ['coalesce', ['get', 'color'], '#7d3cff'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5 } });
 
+  // Israel Hiking Map (Mapeak) routes and points: lines under my own lines, pins under the Nakeb tags.
+  addIhmLayers(map, { points: settings.ihmPoints, routes: settings.ihmRoutes, before: 'mine-lines' });
+
   map.addLayer({ id: 'nakeb-pois', type: 'symbol', source: 'nakebpois', minzoom: 12,
     layout: { 'icon-image': 'nakeb-poi', 'icon-allow-overlap': true } });
   map.addLayer({ id: 'nakeb-pts', type: 'symbol', source: 'nakeb',
@@ -99,6 +105,11 @@ map.on('load', () => {
     map.on('mouseenter', id, () => map.getCanvas().style.cursor = 'pointer');
     map.on('mouseleave', id, () => map.getCanvas().style.cursor = '');
   }
+  for (const id of [...IHM_POINT_LAYERS, ...IHM_ROUTE_LAYERS]) {
+    map.on('mouseenter', id, () => map.getCanvas().style.cursor = 'pointer');
+    map.on('mouseleave', id, () => map.getCanvas().style.cursor = '');
+  }
+  map.on('click', onIhmClick);
   for (const id of ['pois', 'mine-points', 'mine-lines']) {
     map.on('click', id, e => showFeaturePopup(e.features[0], e.lngLat));
     map.on('mouseenter', id, () => map.getCanvas().style.cursor = 'pointer');
@@ -763,6 +774,113 @@ async function openNakebHike(id) {
   });
 }
 
+// ---------------------------------------------------------------- Israel Hiking Map (Mapeak): routes, shared routes, points
+// Tap on the map: my items, open data and Nakeb have their own handlers and win; otherwise the nearest IHM pin, else an IHM route line.
+function onIhmClick(e) {
+  if (editor || (!settings.ihmPoints && !settings.ihmRoutes)) return;
+  const box = r => [[e.point.x - r, e.point.y - r], [e.point.x + r, e.point.y + r]];
+  const mineFirst = ['nakeb-pts', 'nakeb-pois', 'pois', 'mine-points', 'mine-lines'].filter(id => map.getLayer(id));
+  if (map.queryRenderedFeatures(box(6), { layers: mineFirst }).length) return;
+  const vis = ids => ids.filter(id => map.getLayer(id) && map.getLayoutProperty(id, 'visibility') !== 'none');
+  const pt = map.queryRenderedFeatures(box(10), { layers: vis(IHM_POINT_LAYERS) })[0];
+  if (pt) return pt.layer.id === 'ihm-shared' ? openIhmRoute(ihmId(pt), pt) : showIhmPoint(pt);
+  const ln = map.queryRenderedFeatures(box(7), { layers: vis(IHM_ROUTE_LAYERS) })[0];
+  if (ln) openIhmRoute(ihmId(ln), ln);
+}
+
+const ihmImg = url => url ? `<img class="nakeb-img" src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : '';
+const ihmCredit = url => { try { return url ? `<p class="note">תמונה: ${esc(new URL(url).hostname.replace(/^(www|upload)\./, ''))}</p>` : ''; } catch { return ''; } };
+
+function showIhmPoint(f) {
+  const p = f.properties, id = ihmId(f), cat = ihmCat(p.poiCategory), name = ihmName(p), desc = ihmDesc(p);
+  const coord = f.geometry.coordinates;
+  // A point that is the start of a route (hiking/bike/4x4 relation) opens the route sheet.
+  if (/^OSM_relation_/.test(id) && ['Hiking', 'Bicycle', '4x4'].includes(p.poiCategory)) return openIhmRoute(id, f);
+  const wiki = p.wikidata ? `https://www.wikidata.org/wiki/${encodeURIComponent(p.wikidata)}` : '';
+  popup?.remove();
+  popup = new maplibregl.Popup({ maxWidth: '300px' }).setLngLat(coord).setHTML(`<div class="popup ihm-pop">
+    <div class="ihm-tag" style="color:${cat.color}">${cat.icon} ${esc(cat.he)} · מפת טיולים</div><h4>${esc(name)}</h4>
+    ${ihmImg(p.image)}${desc ? `<p class="ihm-desc">${esc(desc)}</p>` : ''}
+    <div class="btns"><button class="btn primary" data-act="nav">נווט לכאן</button><button class="btn" data-act="save">שמור אצלי</button>
+      <a class="btn" href="${esc(ihmLink(id))}" target="_blank" rel="noopener">עוד מידע</a>
+      ${p.website ? `<a class="btn" href="${esc(p.website)}" target="_blank" rel="noopener">אתר</a>` : ''}
+      ${wiki ? `<a class="btn" href="${esc(wiki)}" target="_blank" rel="noopener">ויקינתונים</a>` : ''}</div>
+    <p class="note ihm-src">© Mapeak / Israel Hiking Map, OpenStreetMap${p.image ? ', תמונה מהמקור שלה' : ''}</p></div>`).addTo(map);
+  const el = popup.getElement();
+  el.querySelector('[data-act=nav]').onclick = () => { popup.remove(); startNav({ name, coord }); };
+  el.querySelector('[data-act=save]').onclick = async () => {
+    popup.remove();
+    await saveItem({ id: uid(), kind: 'point', name, desc: [desc, ihmLink(id)].filter(Boolean).join('\n'), color: cat.color.startsWith('#') ? cat.color : '#1e88e5', geometry: { type: 'Point', coordinates: coord } });
+    toast('נשמר בנקודות שלך');
+  };
+}
+
+function drawIhmTrack(lines, color, fit = true) {
+  const features = lines.filter(l => l.length > 1).map(l => ({ type: 'Feature', geometry: { type: 'LineString', coordinates: l.map(c => c.slice(0, 2)) }, properties: { color } }));
+  map.getSource('ihmtrack')?.setData({ type: 'FeatureCollection', features });
+  if (fit && features.length) map.fitBounds(bboxOf({ type: 'FeatureCollection', features }), { padding: { top: 60, bottom: Math.round(innerHeight * 0.45), left: 40, right: 40 }, maxZoom: 15 });
+}
+function clearIhmTrack() { map.getSource('ihmtrack')?.setData(empty()); }
+const ihmAsRoute = d => ({ id: `ihm-${d.id}`, title: d.title, line: (d.lines?.[0] || []).map(c => c.slice(0, 2)), driveLine: [],
+  extraLines: (d.lines || []).slice(1).map(l => l.map(c => c.slice(0, 2))), stations: [], start: d.start });
+
+// Route sheet: a route someone shared on Israel Hiking Map, or a marked trail (OSM route relation).
+async function openIhmRoute(id, f) {
+  popup?.remove();
+  const p = f?.properties || {}, cat = ihmCat(p.poiCategory || 'Hiking'), shared = id.startsWith('Users_');
+  const title0 = f ? ihmName(p) : 'מסלול';
+  if (f?.geometry?.type?.includes('LineString')) drawIhmTrack(f.geometry.type === 'LineString' ? [f.geometry.coordinates] : f.geometry.coordinates, cat.color, false);
+  openSheet('ihmRoute', title0, '<p class="note">טוען את המסלול…</p>');
+  let d = null;
+  try { d = await ihmFullRoute(id, { idb }); } catch { /* fall back to what the tile has */ }
+  if (sheetOpen() !== 'ihmRoute') return;
+  if (d?.lines?.length) drawIhmTrack(d.lines, cat.color);
+  else if (f?.geometry?.type === 'Point') map.flyTo({ center: f.geometry.coordinates, zoom: 14 });
+  const title = d?.title || title0, desc = d?.desc || ihmDesc(p);
+  const km = d?.km ?? (p.poiLength ? p.poiLength / 1000 : null);
+  const maps = await idb.kvGet('routeMaps', {});
+  const stat = (k, v) => v || v === 0 ? `<div><span>${k}</span><b>${esc(v)}</b></div>` : '';
+  const start = d?.start || d?.lines?.[0]?.[0] || (f?.geometry?.type === 'Point' ? f.geometry.coordinates : null);
+  openSheet('ihmRoute', title, `
+    <div class="ihm-tag" style="color:${cat.color}">${cat.icon} ${shared ? 'מסלול ששיתפו ב-Israel Hiking Map' : `${esc(cat.he)} מסומן (OpenStreetMap)`}</div>
+    ${ihmImg(p.image && !p.image.includes('/thumbnail') ? p.image : (shared ? `${IHM_SITE}/api/urls/${id.slice(6)}/thumbnail` : ''))}
+    ${desc ? `<p class="ihm-desc">${esc(desc)}</p>` : ''}
+    <div class="nakeb-stats">
+      ${stat('סוג', cat.he)}${stat('רמת קושי', ihmDiff(d?.difficulty || p.poiDifficulty))}${stat('אורך', km ? `${km.toFixed(1)} ק"מ` : '')}
+      ${stat('עלייה מצטברת', d?.gain ? `${Math.round(d.gain)} מ'` : '')}${stat('ירידה מצטברת', d?.loss ? `${Math.round(d.loss)} מ'` : '')}
+    </div>
+    ${d ? '' : `<p class="note">${navigator.onLine ? 'לא הצלחתי לטעון את הקו המלא. מוצג החלק שעל המפה.' : 'אין קליטה, והמסלול הזה עוד לא נשמר במכשיר.'}</p>`}
+    <div class="btns"><button class="btn primary" id="ihNav" ${start ? '' : 'disabled'}>נווט להתחלה</button>
+      ${d?.lines?.length ? `<button class="btn" id="ihFit">הצג על המפה</button><button class="btn" id="ihSave">שמור אצלי</button>
+      <button class="btn" id="ihMaps">${maps[`ihm-${id}`] ? '✓ מפות שמורות' : '⬇ מפות לבלי קליטה'}</button><button class="btn" id="ihGpx">📤 GPX</button>` : ''}
+      <button class="btn" id="ihClear">הסתר קו</button></div>
+    <div class="group">קישורים</div>
+    <div class="btns"><a class="btn" href="${esc(ihmLink(id))}" target="_blank" rel="noopener">ב-Israel Hiking Map</a>
+      ${(d?.website || p.website) ? `<a class="btn" href="${esc(d?.website || p.website)}" target="_blank" rel="noopener">אתר המסלול</a>` : ''}
+      ${osmLink(id) ? `<a class="btn" href="${esc(osmLink(id))}" target="_blank" rel="noopener">OSM</a>` : ''}</div>
+    <p class="note">${shared ? 'מסלול שמשתמש שיתף בפומבי ב-Israel Hiking Map (Mapeak).' : 'מסלול מסומן מ-OpenStreetMap, כפי שמוצג ב-Israel Hiking Map.'} © Mapeak CC BY-NC-SA 3.0, © OpenStreetMap contributors. לשימוש אישי. לפני יציאה לשטח בדקו בטיחות, שטחי אש וסגירות.</p>`, root => {
+    root.querySelector('#ihNav').onclick = () => { closeSheet(); startNav({ name: `תחילת ${title}`, coord: start.slice(0, 2) }); };
+    root.querySelector('#ihClear').onclick = () => { clearIhmTrack(); closeSheet(); };
+    root.querySelector('#ihFit')?.addEventListener('click', () => { closeSheet(); drawIhmTrack(d.lines, cat.color); });
+    root.querySelector('#ihSave')?.addEventListener('click', async () => {
+      for (const [i, l] of d.lines.entries()) {
+        await saveItem({ id: uid(), kind: 'track', name: i ? `${title} (${i + 1})` : title, desc: [desc, ihmLink(id)].filter(Boolean).join('\n'), color: cat.color,
+          geometry: { type: 'LineString', coordinates: l.map(c => c.slice(0, 2)) } });
+      }
+      toast('המסלול נשמר אצלך (ומסתנכרן למכשירים)');
+    });
+    root.querySelector('#ihMaps')?.addEventListener('click', async () => { await downloadRouteMaps(ihmAsRoute(d)); if (sheetOpen() === 'ihmRoute') openIhmRoute(id, f); });
+    root.querySelector('#ihGpx')?.addEventListener('click', async () => {
+      const its = d.lines.map((l, i) => ({ kind: 'track', name: i ? `${title} (${i + 1})` : title, geometry: { type: 'LineString', coordinates: l } }));
+      const how = await shareOrDownload(`ihm-${id}.gpx`, toGPX(its, title));
+      if (how === 'downloaded') toast('קובץ ה-GPX ירד');
+    });
+  });
+}
+
+// IHM vector tiles for "download area" and route maps, when one of the IHM layers is on.
+const ihmOfflineSources = () => settings.ihmPoints || settings.ihmRoutes ? [IHM] : [];
+
 // ---------------------------------------------------------------- panels
 const panels = {
   // Nakeb routes: filters like a hiking app (difficulty, length, duration, area, season, features); the map shows only what passes.
@@ -872,16 +990,22 @@ const panels = {
 
   async data() {
     openSheet('data', 'מידע ציבורי פתוח', `
-      <p class="note">נטען לאזור שעל המסך (מזום 10 ומעלה) ונשמר לשימוש בלי קליטה. מקורות: OpenStreetMap, ויקיפדיה, Open-Meteo.</p>
+      <p class="note">נטען לאזור שעל המסך (מזום 10 ומעלה) ונשמר לשימוש בלי קליטה. מקורות: OpenStreetMap, ויקיפדיה, Israel Hiking Map, Open-Meteo.</p>
       ${POI_LAYERS.map(l => `<label class="row"><input type="checkbox" data-poi="${l.id}" ${settings.pois.has(l.id) ? 'checked' : ''}>
         <div class="grow"><div class="title">${l.icon} ${l.name}</div></div><span style="width:12px;height:12px;border-radius:50%;background:${l.color}"></span></label>`).join('')}
       <label class="row"><input type="checkbox" id="wiki" ${settings.wiki ? 'checked' : ''}><div class="grow"><div class="title">📚 ערכי ויקיפדיה באזור</div><div class="sub">מקומות עם מאמר, בעברית ובאנגלית</div></div></label>
+      <div class="group">Israel Hiking Map (Mapeak)</div>
+      <label class="row"><input type="checkbox" id="ihmR" ${settings.ihmRoutes ? 'checked' : ''}><div class="grow"><div class="title">🥾 מסלולי טיול</div><div class="sub">שבילים מסומנים ומסלולים ששיתפו באפליקציה (קו מקווקו, מזום 10). לחיצה: פרטים, קו מלא, ניווט, GPX</div></div></label>
+      <label class="row"><input type="checkbox" id="ihmP" ${settings.ihmPoints ? 'checked' : ''}><div class="grow"><div class="title">📍 נקודות עניין</div><div class="sub">מעיינות, תצפיות, עתיקות, מערות, חניונים ועוד, עם תיאור ותמונה (מזום 11)</div></div></label>
       <div class="group">מזג אוויר במרכז המפה</div><div id="wx" class="note">טוען…</div>`, async root => {
       root.querySelectorAll('[data-poi]').forEach(i => i.onchange = () => {
         i.checked ? settings.pois.add(i.dataset.poi) : settings.pois.delete(i.dataset.poi);
         idb.kvSet('pois', [...settings.pois]); refreshPois();
       });
       root.querySelector('#wiki').onchange = e => { settings.wiki = e.target.checked; idb.kvSet('wiki', settings.wiki); refreshPois(); };
+      const ihmToggle = () => { setIhmVisible(map, { points: settings.ihmPoints, routes: settings.ihmRoutes }); if (!settings.ihmRoutes) clearIhmTrack(); };
+      root.querySelector('#ihmR').onchange = e => { settings.ihmRoutes = e.target.checked; idb.kvSet('ihmRoutes', settings.ihmRoutes); ihmToggle(); };
+      root.querySelector('#ihmP').onchange = e => { settings.ihmPoints = e.target.checked; idb.kvSet('ihmPoints', settings.ihmPoints); ihmToggle(); };
       try {
         const c = map.getCenter(); const w = await weatherAt(c.lat.toFixed(3), c.lng.toFixed(3));
         const d = w.daily;
@@ -1038,9 +1162,10 @@ const panels = {
           const [lon, lat] = here();
           const u = new URL('https://nominatim.openstreetmap.org/search');
           u.search = new URLSearchParams({ q: t, format: 'jsonv2', limit: 15, 'accept-language': 'he,en', viewbox: `${lon - 1},${lat + 1},${lon + 1},${lat - 1}` });
-          const list = await (await fetch(u)).json();
+          const [list, ihmRes] = await Promise.all([fetch(u).then(r => r.json()), ihmSearch(t).catch(() => [])]);
           placeQ = t;
-          const more = list.map(x => ({ icon: '🗺️', name: x.name || x.display_name.split(',')[0], sub: x.display_name.split(',').slice(1, 3).join(',').trim(), coord: [+x.lon, +x.lat], bbox: x.boundingbox }));
+          const fromIhm = ihmRes.slice(0, 15).map(x => ({ icon: /^OSM_relation_|^Users_/.test(x.id) ? '🥾' : '📍', name: x.name, sub: x.sub, coord: x.coord, ihm: x.id }));
+          const more = fromIhm.concat(list.map(x => ({ icon: '🗺️', name: x.name || x.display_name.split(',')[0], sub: x.display_name.split(',').slice(1, 3).join(',').trim(), coord: [+x.lon, +x.lat], bbox: x.boundingbox })));
           placeRes = more;
           onl.innerHTML = more.length ? '<div class="group">מקומות</div>' + more.map(row).join('') : '<p class="note">לא נמצאו מקומות.</p>';
           bind(onl, placeRes);
@@ -1090,12 +1215,12 @@ const panels = {
       <p class="note">${sync.enabled ? (sync.user ? `מחובר כ-${esc(sync.user.email)}` : 'התחבר עם גוגל כדי לסנכרן בין המכשירים.') : 'הסנכרון עוד לא הוגדר (Firebase). בינתיים הכל נשמר במכשיר.'}</p>
       ${sync.enabled ? `<div class="btns">${sync.user ? '<button class="btn" id="so">התנתק</button>' : '<button class="btn primary" id="si">התחברות עם Google</button>'}</div>` : ''}
       <div class="group">אודות ומקורות</div>
-      <p class="note">אפליקציה אישית. מפות ומידע: Israel Hiking Map (CC BY-NC-SA), OpenStreetMap (ODbL), OpenTopoMap, Esri, Waymarked Trails, Terrain Tiles (AWS), ויקיפדיה (CC BY-SA), Open-Meteo.
+      <p class="note">אפליקציה אישית. מפות ומידע: Israel Hiking Map / Mapeak (מפות, מסלולים ונקודות עניין, CC BY-NC-SA), OpenStreetMap (ODbL), OpenTopoMap, Esri, Waymarked Trails, Terrain Tiles (AWS), ויקיפדיה (CC BY-SA), Open-Meteo.
         אין באפליקציה תוכן מאתרים בתשלום. מסלולים מודרכים נטענים רק מהקבצים הפרטיים שלך.</p>`, root => {
       const ctl = new AbortController();
       root.querySelector('#dl').onclick = async e => {
         e.target.disabled = true;
-        const srcs = [base, ...RASTER_OVERLAYS.filter(o => settings.overlays.has(o.id) && o.offline)];
+        const srcs = [base, ...RASTER_OVERLAYS.filter(o => settings.overlays.has(o.id) && o.offline), ...ihmOfflineSources()];
         if (settings.hillshade || settings.terrain) srcs.push({ ...DEM, maxzoom: Math.min(DEM.maxzoom, 12) });
         const r = await downloadArea(srcs, b, z, zMax, (d, t, f) => { const el = root.querySelector('#dlProg'); if (el) el.textContent = `מוריד… ${d}/${t}${f ? ` (${f} נכשלו)` : ''}`; }, ctl.signal);
         toast(r.failed ? `הורדה הסתיימה, ${r.failed} אריחים נכשלו` : 'האזור נשמר לשימוש בלי קליטה');
@@ -1144,7 +1269,7 @@ async function downloadRouteMaps(route) {
   const b = new maplibregl.LngLatBounds([Math.min(...lons) - pad, Math.min(...lats) - pad], [Math.max(...lons) + pad, Math.max(...lats) + pad]);
   let base = BASEMAPS.find(x => x.id === settings.base);
   if (!base?.offline) base = BASEMAPS.find(x => x.offline);
-  const srcs = [base, ...RASTER_OVERLAYS.filter(o => settings.overlays.has(o.id) && o.offline)];
+  const srcs = [base, ...RASTER_OVERLAYS.filter(o => settings.overlays.has(o.id) && o.offline), ...ihmOfflineSources()];
   if (settings.hillshade || settings.terrain) srcs.push({ ...DEM, maxzoom: Math.min(DEM.maxzoom, 12) });
   let zMax = 16;
   while (zMax > 12 && countTiles(b, 8, zMax) * srcs.length > MAX_TILES) zMax--;
@@ -1161,6 +1286,7 @@ function goTo(r) {
   closeSheet();
   if (r.route) return startRoute(r.route);
   if (r.nakeb != null) return openNakebHike(r.nakeb);
+  if (r.ihm && /^OSM_relation_|^Users_/.test(r.ihm)) { map.flyTo({ center: r.coord, zoom: 13 }); return openIhmRoute(r.ihm, { properties: { poiCategory: 'Hiking', name: r.name }, geometry: { type: 'Point', coordinates: r.coord } }); }
   if (r.item && r.item.kind === 'track') return map.fitBounds(bboxOf({ type: 'Feature', geometry: r.item.geometry }), { padding: 60 });
   if (r.bbox) {
     const [s, n, w, e] = r.bbox.map(Number);
