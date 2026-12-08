@@ -1183,6 +1183,24 @@ const panels = {
           } catch (e) { toast(e.auth ? 'צריך להתחבר שוב לגוגל' : 'לא הצלחתי להוריד מהדרייב'); b.disabled = false; b.textContent = 'הורד'; }
         });
       };
+      // Routes already on the device whose Drive file is newer are refreshed right away (texts and stations; the
+      // downloaded maps and drawn map stay), so a rebuilt route reaches the phone without tapping "עדכן" on each.
+      const refreshSaved = async () => {
+        const todo = index.map(f => [f, saved.find(x => x.driveId === f.id)])
+          .filter(([f, o]) => o && f.modifiedTime && (!o.driveModified || o.driveModified < f.modifiedTime));
+        let n = 0;
+        for (const [f, o] of todo) {
+          try {
+            const r = await getDriveRoute(token, f);
+            if (o.mapBlob) r.mapBlob = o.mapBlob;
+            if (o.id !== r.id) await idb.del('routes', o.id);
+            await idb.put('routes', r);
+            saved[saved.indexOf(o)] = r; n++;
+            if (guide.route?.id === r.id) { guide.route = withEdits(r); drawGuide(); }
+          } catch { /* stays marked for a manual update */ }
+        }
+        if (n) { toast(n === 1 ? 'מסלול אחד במכשיר עודכן מהדרייב' : `${n} מסלולים במכשיר עודכנו מהדרייב`, 3500); show(); }
+      };
       root.querySelector('#drv')?.addEventListener('click', async () => {
         list.innerHTML = '<p class="note">טוען מהדרייב…</p>';
         try {
@@ -1195,7 +1213,7 @@ const panels = {
           root.querySelector('#libFilters').classList.toggle('hidden', !index.length);
           if (!res.folder) list.innerHTML = `<p class="note">לא מצאתי בדרייב תיקייה בשם "${DRIVE_FOLDER}".</p>`;
           else if (!index.length) list.innerHTML = '<p class="note">התיקייה ריקה.</p>';
-          else show();
+          else { show(); await refreshSaved(); }
         } catch (e) { list.innerHTML = `<p class="note">${navigator.onLine ? 'לא הצלחתי להתחבר לדרייב. נסה שוב.' : 'אין קליטה. מסלולים שכבר במכשיר עובדים כרגיל.'}</p>`; }
       });
       root.querySelector('#libQ').oninput = debounce(show, 200);

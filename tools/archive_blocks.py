@@ -138,11 +138,14 @@ def split_stations(blocks, numbers):
         for s in sentences:
             ms = [n for n in map(int, MARK_P.findall(s)) if n in numbers]
             if reset and ms:
+                # The sentence that opens a section moves to the last station it reaches ("from the parking (2) we climb
+                # the hill (3)" -> 3).
                 cand = [n for n in ms if n <= top + MAX_SKIP]
-                new = cand[:1]; reset = False
+                new = cand[-1:]; reset = False
                 if new and new[0] == cur: new = []
             else:
-                new = sorted(n for n in ms if cur < n <= cur + MAX_SKIP)
+                # After a section went back to an earlier station, the walk may skip ahead to where the text left off.
+                new = sorted(n for n in ms if cur < n <= max(cur, top) + MAX_SKIP)
             if new:
                 first = not buf
                 flush(); prev = parts[cur]; cur = new[0]; top = max(top, cur); parts.setdefault(cur, [])
