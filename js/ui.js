@@ -4,25 +4,25 @@ export { $ };
 
 export const esc = s => String(s ?? '').replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c]));
 
-// Android back button: each open overlay (bottom sheet, reading page) adds a history entry, and "back" closes the top one
-// instead of leaving the app.
+// Android back button: while any overlay (bottom sheet, reading page) is open, one extra history entry sits on top, and
+// "back" closes the top overlay instead of leaving the app. Closing from the UI removes that entry again.
 const overlays = [];
-let ignorePops = 0;
+let guard = false, pendingBack = false;
 export function overlayOpened(name, close) {
   if (overlays.some(o => o.name === name)) return;
   overlays.push({ name, close });
-  history.pushState({ overlay: name }, '');
+  if (!guard && !pendingBack) { history.pushState({ overlay: 1 }, ''); guard = true; }
 }
 export function overlayClosed(name) {
   const i = overlays.findIndex(o => o.name === name);
   if (i < 0) return;
   overlays.splice(i, 1);
-  ignorePops++; history.back();
+  if (!overlays.length && guard) { guard = false; pendingBack = true; history.back(); }
 }
 window.addEventListener('popstate', () => {
-  if (ignorePops) { ignorePops--; return; }
-  const o = overlays.pop();
-  o?.close();
+  if (pendingBack) pendingBack = false; // our own history.back() finished
+  else { guard = false; overlays[overlays.length - 1]?.close(); }
+  if (overlays.length && !guard) { history.pushState({ overlay: 1 }, ''); guard = true; }
 });
 
 let current = null;
