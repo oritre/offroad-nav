@@ -178,3 +178,27 @@ details.stations .row { cursor: pointer; }
 .editbar .btns { margin: 8px 0 0; }
 .station-pin.edited { background: #2e7d32; }
 .station-pin.sel { outline: 3px solid #ffb300; outline-offset: 2px; transform: scale(1.15); }
+
+/* Nakeb routes */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.chipx { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 6px 12px; font-size: 13px; }
+.chipx.on { background: var(--brand); color: var(--brand-ink); border-color: var(--brand); }
+.chipx.lvlchip { border-color: var(--c); color: var(--c); font-weight: 600; }
+.chipx.lvlchip.on { background: var(--c); color: #fff; }
+.chipx small { opacity: .75; font-weight: 400; }
+.nakeb-badge { flex: none; width: 26px; height: 26px; border-radius: 7px; color: #fff; font-weight: 700; display: grid; place-items: center; border: 2px solid #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); }
+.newtag { background: #ffd600; color: #3a3000; border-radius: 6px; padding: 0 6px; font-size: 12px; font-weight: 600; }
+.nakeb-tag { display: inline-block; font-size: 12px; font-weight: 700; color: #a0522d; letter-spacing: .02em; margin-bottom: 4px; }
+.nakeb-prolog { font-weight: 600; margin: 4px 0 8px; }
+.nakeb-img { width: 100%; max-height: 200px; object-fit: cover; border-radius: 10px; margin: 4px 0 8px; display: block; }
+.popup .nakeb-img { max-height: 120px; }
+.nakeb-meta .lvl { color: #fff; border-radius: 6px; padding: 1px 7px; font-weight: 600; }
+.nakeb-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin: 8px 0; }
+.nakeb-stats div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px; display: flex; flex-direction: column; }
+.nakeb-stats span { font-size: 12px; color: var(--muted); }
+.nakeb-text { white-space: pre-line; line-height: 1.6; font-size: 15px; }
+/* Israel Hiking Map (Mapeak) items */
+.ihm-tag { display: inline-block; font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+.ihm-desc { white-space: pre-line; margin: 4px 0 8px; max-height: 40vh; overflow: auto; }
+.popup .ihm-desc { max-height: 140px; }
+.popup .ihm-src { font-size: 11px; margin-top: 6px; }

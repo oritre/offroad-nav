@@ -1,0 +1,34 @@
+# Builds the whole-country offline map files (see tools/offline/build.sh) and force-pushes them to the
+# `offline-maps` branch (no history, so the repo does not grow). The app downloads them from raw.githubusercontent.com.
+name: offline-maps
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 1 * *'   # monthly refresh of the OSM data
+  push:
+    branches: [main]
+    paths: ['tools/offline/**', '.github/workflows/offline-maps.yml']
+  pull_request:
+    paths: ['tools/offline/**', '.github/workflows/offline-maps.yml']
+permissions:
+  contents: write
+concurrency: { group: offline-maps, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: OUT=$RUNNER_TEMP/out WORK=$RUNNER_TEMP/work tools/offline/build.sh
+      - name: Publish to the offline-maps branch
+        run: |
+          cd "$RUNNER_TEMP/out"
+          git init -q -b offline-maps
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "Offline maps $(jq -r .built maps/manifest.json)"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" offline-maps
