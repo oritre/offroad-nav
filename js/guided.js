@@ -59,9 +59,25 @@ function richText(text, links, stationNums) {
 }
 
 // A coordinate inside a Waze / Google Maps link, so the app can navigate there by itself too.
+// Waze short links carry a geohash: waze.com/ul/h<geohash>.
+function geohash(h) {
+  const B = '0123456789bcdefghjkmnpqrstuvwxyz';
+  let lat = [-90, 90], lon = [-180, 180], even = true;
+  for (const c of h) {
+    const v = B.indexOf(c); if (v < 0) return null;
+    for (let m = 16; m; m >>= 1) {
+      const r = even ? lon : lat, mid = (r[0] + r[1]) / 2;
+      if (v & m) r[0] = mid; else r[1] = mid;
+      even = !even;
+    }
+  }
+  return [(lon[0] + lon[1]) / 2, (lat[0] + lat[1]) / 2];
+}
 export function linkCoord(href) {
   try {
     const u = new URL(href);
+    const gh = /(^|\.)waze\.com$/i.test(u.hostname) && u.pathname.match(/^\/ul\/h([0-9b-hjkmnp-z]{5,12})$/);
+    if (gh) return geohash(gh[1]);
     const ll = u.searchParams.get('ll') || u.searchParams.get('q') || u.searchParams.get('query') || u.searchParams.get('destination') || u.searchParams.get('daddr')
       || (u.pathname.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) || [])[0]?.slice(1);
     const m = ll && ll.match(/(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/);
@@ -86,7 +102,7 @@ function linkHtml(label, href, inline = false) {
 // A p/d block may carry inline links as a third element: [{ t: 'text in the paragraph', href }].
 export function blocksToHtml(blocks, stationNums) {
   return (blocks || []).map(([t, text, extra]) => {
-    if (t === 'h') return `<h3>${esc(text)}</h3>`;
+    if (t === 'h') return `<h3>${richText(text, null, null)}</h3>`;
     if (t === 's') return `<h3 class="section" id="sec-${esc(text)}">${esc(extra || '')}</h3>`;
     if (t === 'a') return linkHtml(text, extra || '');
     if (t === 'v') return `<blockquote class="verse">${esc(text).replace(/\n/g, '<br>')}</blockquote>`;
