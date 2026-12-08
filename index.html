@@ -61,16 +61,26 @@
     <div class="sheet-body" id="sheetBody"></div>
   </section>
 
-  <!-- Reading popup for guided route stations -->
-  <section class="reader hidden" id="reader" role="dialog" aria-modal="true">
+  <!-- Reading page for guided route stations (full screen on phones) -->
+  <section class="reader hidden" id="reader" role="dialog" aria-modal="true" aria-labelledby="readerTitle">
     <div class="reader-head">
+      <button class="iconbtn" id="readerClose" aria-label="חזרה למפה">→</button>
       <h2 id="readerTitle"></h2>
-      <div class="reader-actions">
-        <button class="iconbtn" id="readerSpeak" aria-label="הקרא">🔊</button>
-        <button class="iconbtn" id="readerClose" aria-label="סגור">✕</button>
-      </div>
+      <button class="iconbtn" id="readerSpeak" aria-label="הקרא בקול">🔊</button>
+    </div>
+    <div class="reader-tools">
+      <button class="tbtn" id="readerSmaller" aria-label="טקסט קטן יותר">א−</button>
+      <button class="tbtn" id="readerBigger" aria-label="טקסט גדול יותר">א+</button>
+      <span class="grow"></span>
+      <button class="tbtn" id="readerMap" aria-label="הצג במפה">📍 במפה</button>
+      <button class="tbtn primary" id="readerNav" aria-label="נווט לתחנה">🧭 נווט לתחנה</button>
     </div>
     <div class="reader-body" id="readerBody"></div>
+    <div class="reader-steps" id="readerSteps">
+      <button class="stepbtn" id="readerPrev">› הקודמת</button>
+      <span id="readerPos"></span>
+      <button class="stepbtn" id="readerNext">הבאה ‹</button>
+    </div>
   </section>
 
   <div class="toast hidden" id="toast"></div>
