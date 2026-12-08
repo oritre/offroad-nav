@@ -10,7 +10,7 @@ nothing is left out: the stories and Tanakh quotes in the highlighted boxes, the
 and navigation links with their addresses. Station numbers in the text are written as (N); the app makes them tappable.
 
 Block types (see js/guided.js): h heading, p paragraph [p, text, [{t, href}]], v quote, d note,
-a link [a, label, href], s section [s, id, title].
+a link [a, label, href]; a section heading is [h, title, {id}] (target of '#id' links).
 """
 import json, re, sys
 from pathlib import Path
@@ -69,7 +69,7 @@ def page_blocks(soup):
         elif 'text-parts-list' in cls or 'important-to-know-block' in cls:
             for c in el.find_all(recursive=False):
                 if c.name == 'h2':
-                    sec += 1; blocks.append(['s', f'part{sec}', clean(c.get_text())])
+                    sec += 1; blocks.append(['h', clean(c.get_text()), {'id': f'part{sec}'}])
                 elif c.name in ('h3', 'h4'):
                     blocks.append(['h', clean(c.get_text())])
                 elif c.name == 'blockquote':
@@ -116,7 +116,7 @@ def split_stations(blocks, numbers):
                 # Headings right before a paragraph that opens a station belong to that station.
                 if first:
                     k = len(prev)
-                    while k and prev[k - 1][0] in ('s', 'h'): k -= 1
+                    while k and prev[k - 1][0] == 'h': k -= 1
                     parts[cur][:0] = prev[k:]; del prev[k:]
             buf.append(s)
         flush()
@@ -139,10 +139,10 @@ def rebuild(html_path, route_path):
             i = next(i for i, b in enumerate(bl) if b[0] == 'h' and b[1] == 'מושגים חשובים')
             intro += bl[i:]; del bl[i:]
     # Table of contents: section headings become links that jump to the station holding them.
-    toc = [b for n, bl in sorted(parts.items()) if n for b in bl if b[0] == 's']
+    toc = [b for n, bl in sorted(parts.items()) if n for b in bl if b[0] == 'h' and len(b) > 2]
     if toc:
         intro.append(['h', 'חלקי המסלול'])
-        intro += [['a', b[2], '#' + b[1]] for b in toc]
+        intro += [['a', b[1], '#' + b[2]['id']] for b in toc]
     route['intro'] = intro
     for s in route['stations']:
         s['blocks'] = parts.get(int(s.get('n', s.get('number'))), [])

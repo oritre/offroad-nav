@@ -98,12 +98,11 @@ function linkHtml(label, href, inline = false) {
 }
 
 // Block types: h heading, p paragraph, v verse/quote box, d driving directions, a link [a, label, href],
-// s section anchor [s, id, title] (target of "#id" links, e.g. the second part of a route).
+// a section heading is [h, title, { id }] (target of "#id" links, e.g. the second part of a route).
 // A p/d block may carry inline links as a third element: [{ t: 'text in the paragraph', href }].
 export function blocksToHtml(blocks, stationNums) {
   return (blocks || []).map(([t, text, extra]) => {
-    if (t === 'h') return `<h3>${richText(text, null, null)}</h3>`;
-    if (t === 's') return `<h3 class="section" id="sec-${esc(text)}">${esc(extra || '')}</h3>`;
+    if (t === 'h') return extra?.id ? `<h3 class="section" id="sec-${esc(extra.id)}">${richText(text, null, null)}</h3>` : `<h3>${richText(text, null, null)}</h3>`;
     if (t === 'a') return linkHtml(text, extra || '');
     if (t === 'v') return `<blockquote class="verse">${esc(text).replace(/\n/g, '<br>')}</blockquote>`;
     const body = richText(text, Array.isArray(extra) ? extra : null, stationNums).replace(/\n+/g, '<br>');
@@ -198,7 +197,7 @@ document.addEventListener('click', e => {
 // A section link whose target is in another station's text opens that station at the section.
 function jumpToSectionStation(id) {
   const r = readerCtx.route;
-  const s = r.stations.find(x => (x.blocks || []).some(b => b[0] === 's' && b[1] === id));
+  const s = r.stations.find(x => (x.blocks || []).some(b => b[0] === 'h' && b[2]?.id === id));
   if (!s) return;
   openStation(r, s.n);
   requestAnimationFrame(() => $('#readerBody').querySelector(`#sec-${CSS.escape(id)}`)?.scrollIntoView({ block: 'start' }));
