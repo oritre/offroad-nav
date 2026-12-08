@@ -58,6 +58,7 @@ def intro_blocks(soup, col):
         if t and 'מנוי' not in t: blocks.append(['p', t])
     for el in col.find_all(recursive=False):
         cls = el.get('class') or []
+        if 'text-parts-list' in cls: break  # boxes further down belong to the route text
         if 'alert-msg' in cls:
             blocks.append(['d', text_of(el)[0]])
         elif 'important-info' in cls:
@@ -68,15 +69,18 @@ def intro_blocks(soup, col):
         elif 'target-info' in cls:
             t = el.select_one('.title')
             if t: blocks.append(['h', clean(t.get_text())])
-            for p in el.find_all('p'): blocks.append(['p', text_of(p)[0]])
+            for p in el.find_all(['p', 'li']): blocks.append(['p', text_of(p)[0].replace('\n', ' ')])
     return [b for b in blocks if b[1]]
 
 
 def page_blocks(soup, col):
-    """The route text in order (sections, paragraphs, highlighted boxes with quotes), before splitting into stations."""
-    blocks, sec = [], 0
+    """The route text in order (sections, paragraphs, highlighted boxes with quotes), before splitting into stations,
+    and the side boxes (glossary, where to eat) that go to the intro."""
+    blocks, side, sec, started = [], [], 0, False
     for el in col.find_all(recursive=False):
         cls = el.get('class') or []
+        if 'text-parts-list' in cls: started = True
+        if not started: continue
         if 'text-parts-list' in cls or 'important-to-know-block' in cls or 'has-background' in cls:
             for c in el.find_all(recursive=False):
                 if c.name == 'h2':
@@ -96,21 +100,33 @@ def page_blocks(soup, col):
                         rest = re.sub(r'לחצ/י על\s*$', '', rest.strip()).strip(' :\n')
                         if rest: blocks.append(['p', rest])
                         for l in links: blocks.append(['a', l['t'], l['href']])
+        elif 'target-info' in cls:  # e.g. "מידע ממוקד ומדויק" in the middle of the route
+            t = el.select_one('.title')
+            if t: blocks.append(['h', clean(t.get_text())])
+            for p in el.find_all(['p', 'li']):
+                tt = text_of(p)[0].replace('\n', ' ')
+                if tt: blocks.append(['p', tt])
+        elif 'alert-msg' in cls:
+            blocks.append(['d', text_of(el)[0]])
         elif 'short-story-block' in cls:
             t = el.select_one('h3')
-            blocks.append(['h', clean(t.get_text()) if t else 'מושגים חשובים', {'glossary': 1}])
-            for p in el.select('.content p'): blocks.append(['p', text_of(p)[0]])
-    return [b for b in blocks if b[1]]
+            side.append(['h', clean(t.get_text()) if t else 'מושגים חשובים'])
+            for p in el.select('.content p'): side.append(['p', text_of(p)[0]])
+    return [b for b in blocks if b[1]], [b for b in side if b[1]]
 
 
 SENT = re.compile(r'(?<=[.!?])\s+(?=[^\s])')
 
 
 def split_stations(blocks, numbers):
-    """Assigns each block to a station: a station starts at the first sentence that mentions it for the first time
-    (in increasing order). Text before station 1 is the intro. Later mentions of earlier stations don't move text back."""
-    cur, parts = 0, {0: []}
+    """Assigns each block to a station. Within a section a station starts at the first sentence that reaches it in
+    order (up to MAX_SKIP ahead). At a new section ("מסלול ההליכה", "חלק שני") the first station mentioned starts it,
+    even when it is an earlier one: driving directions usually list all stops first and the walk then starts again
+    at the parking. Text before station 1 is the intro."""
+    cur, top, reset, parts = 0, 0, False, {0: []}
     for b in blocks:
+        if b[0] == 'h' and len(b) > 2 and b[2].get('id'):
+            reset = cur > 0
         if b[0] not in ('p', 'd') or not MARK_P.search(b[1]):
             parts[cur].append(b); continue
         sentences, buf = SENT.split(b[1]), []
@@ -120,15 +136,21 @@ def split_stations(blocks, numbers):
                 t = ' '.join(buf); ls = [l for l in links if l['t'] in t]
                 parts[cur].append([b[0], t, ls] if ls else [b[0], t]); buf.clear()
         for s in sentences:
-            new = sorted(n for n in map(int, MARK_P.findall(s)) if cur < n <= cur + MAX_SKIP and n in numbers)
+            ms = [n for n in map(int, MARK_P.findall(s)) if n in numbers]
+            if reset and ms:
+                cand = [n for n in ms if n <= top + MAX_SKIP]
+                new = cand[:1]; reset = False
+                if new and new[0] == cur: new = []
+            else:
+                new = sorted(n for n in ms if cur < n <= cur + MAX_SKIP)
             if new:
-                first = not buf and b is not None
-                flush(); prev = parts[cur]; cur = new[0]; parts.setdefault(cur, [])
+                first = not buf
+                flush(); prev = parts[cur]; cur = new[0]; top = max(top, cur); parts.setdefault(cur, [])
                 # Headings right before a paragraph that opens a station belong to that station.
                 if first:
                     k = len(prev)
                     while k and prev[k - 1][0] == 'h': k -= 1
-                    parts[cur][:0] = prev[k:]; del prev[k:]
+                    parts[cur][len(parts[cur]):] = prev[k:]; del prev[k:]
             buf.append(s)
         flush()
     return parts
@@ -145,14 +167,11 @@ def rebuild(html_path, route_path):
     route = json.loads(Path(route_path).read_text(encoding='utf-8'))
     nums = {int(s.get('n', s.get('number'))) for s in route['stations']}
     col = soup.select_one('div.post-content.with-nav') or soup.select_one('.text-parts-list').parent
-    parts = split_stations(page_blocks(soup, col), nums)
+    body, side = page_blocks(soup, col)
+    parts = split_stations(body, nums)
     parts[0][:0] = intro_blocks(soup, col)
-    # The glossary ("מושגים חשובים") is reference material: keep it in the intro rather than in the last station.
-    intro = parts.get(0, [])
-    for n, bl in parts.items():
-        g = next((i for i, b in enumerate(bl) if b[0] == 'h' and len(b) > 2 and b[2].get('glossary')), None)
-        if n and g is not None:
-            intro += [b if b[0] != 'h' else ['h', b[1]] for b in bl[g:]]; del bl[g:]
+    # Side boxes (glossary "מושגים חשובים", where to eat) are reference material: they go to the end of the intro.
+    intro = parts.get(0, []) + side
     # Table of contents: section headings become links that jump to the station holding them.
     toc = [b for n, bl in sorted(parts.items()) if n for b in bl if b[0] == 'h' and len(b) > 2 and b[2].get('id')]
     if toc:
