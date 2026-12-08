@@ -51,6 +51,17 @@ const map = new maplibregl.Map({
 });
 map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
 
+// Android Chrome drops the WebGL context of a page that sat in the background (or under GPU memory pressure):
+// the map turns white and only the HTML markers stay. MapLibre does not always redraw after the context comes back,
+// so if it is not restored within a few seconds, or the page comes back to the front with a lost context, reload.
+// Everything (view, active route, recording) is restored from the device on start.
+let glLostAt = 0;
+const glLost = () => { try { return map.painter?.context?.gl?.isContextLost?.() === true; } catch { return false; } };
+const reloadForMap = () => { if (glLost() && !document.hidden) location.reload(); };
+map.on('webglcontextlost', () => { glLostAt = Date.now(); setTimeout(reloadForMap, 4000); });
+map.on('webglcontextrestored', () => { glLostAt = 0; map.resize(); map.triggerRepaint(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && (glLostAt || glLost())) setTimeout(reloadForMap, 1500); });
+
 // ---------------------------------------------------------------- whole-country vector maps (see country.js)
 // OSM vector basemap + marked trails, read from PMTiles parts (on the device after download, else online).
 const pmProtocol = new pmtiles.Protocol();
