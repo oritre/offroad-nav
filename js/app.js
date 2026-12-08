@@ -4,10 +4,10 @@ import { idb } from './idb.js';
 import { sync } from './sync.js';
 import { distance, bearing, lineLength, fmtDist, fmtTime, bboxOf, parseFile, toGPX, download, routeToGPX, shareOrDownload } from './geo.js';
 import { downloadArea, countTiles, cacheStats, clearTiles, MAX_TILES } from './offline.js';
-import { guide, openReader, openImage, closeReader, toggleSpeak, normalizeRoute, located, ARRIVE_M } from './guided.js';
+import { guide, openReader, openStation, stepStation, readerStation, readerHooks, changeReadSize, openImage, closeReader, toggleSpeak, normalizeRoute, located, ARRIVE_M } from './guided.js';
 import { applyEdits, editId, needsFix } from './routeEdit.js';
 import { listDriveRoutes, getDriveRoute, getDriveImage, DRIVE_FOLDER } from './drive.js';
-import { $, esc, openSheet, closeSheet, sheetOpen, toast, swatches, bindSwatches } from './ui.js';
+import { $, esc, openSheet, closeSheet, sheetOpen, toast, swatches, bindSwatches, overlayOpened, overlayClosed } from './ui.js';
 import { IHM, IHM_SITE, IHM_POINT_LAYERS, IHM_ROUTE_LAYERS, ihmCat, ihmDiff, ihmId, ihmName, ihmDesc, ihmLink, osmLink, ihmFullRoute, ihmSearch, addIhmLayers, setIhmVisible } from './ihm.js';
 import { PartsSource, GLYPHS, SPRITE, BLOCKED, getManifest, savedState, downloadLayer, deleteLayer, downloadDem, deleteDem, demEstimate, demTileCount, DEM_MAX_Z, storageInfo, fmtMB, COUNTRY_BOUNDS } from './country.js';
 import { nakeb, LEVELS, ATTRS, DURATIONS, SEASONS, NEW_DAYS, NAKEB_SITE, levelColor, configFromHash, addNakebIcons, emptyFilter } from './nakeb.js';
@@ -544,7 +544,7 @@ function drawGuide() {
     if (editor) {
       el.onclick = ev => { ev.stopPropagation(); editor.sel = s.n; editor.mode = 'st'; previewEdit(); };
       m.on('dragend', () => { const ll = m.getLngLat(); editor.st[String(s.n)] = [ll.lng, ll.lat]; editor.sel = s.n; previewEdit(); });
-    } else el.onclick = ev => { ev.stopPropagation(); openReader(`📖 ${s.n} · ${s.name}`, s.blocks); };
+    } else el.onclick = ev => { ev.stopPropagation(); openStation(r, s.n); };
     stationMarkers.push(m);
   }
   updateNav();
@@ -569,7 +569,7 @@ async function startRoute(r) {
   const all = [...r.line, ...r.driveLine, ...(r.extraLines || []).flat(), ...(r.extraDriveLines || []).flat(), ...r.stations.filter(located).map(s => [s.lon, s.lat]), ...(r.start ? [r.start] : [])];
   if (all.length) map.fitBounds(bboxOf({ type: 'Feature', geometry: { type: 'MultiPoint', coordinates: all } }), { padding: 60, duration: 800 });
   closeSheet();
-  if (r.intro?.length) openReader(r.title, r.intro);
+  if (r.intro?.length) openReader(r.title, r.intro, { route: guide.route, n: null });
   else if (me?.coord) guide.onPosition(me.coord); // already standing at a station
 }
 // ---------------------------------------------------------------- hand corrections
@@ -675,6 +675,25 @@ async function undoAllEdits() {
 
 $('#readerClose').onclick = closeReader;
 $('#readerSpeak').onclick = toggleSpeak;
+$('#readerPrev').onclick = () => stepStation(-1);
+$('#readerNext').onclick = () => stepStation(1);
+$('#readerSmaller').onclick = () => changeReadSize(-1);
+$('#readerBigger').onclick = () => changeReadSize(1);
+$('#readerNav').onclick = () => { const s = readerStation(); if (!s) return; closeReader(); closeSheet(); startNav({ name: `${s.n} · ${s.name}`, coord: [s.lon, s.lat] }); };
+$('#readerMap').onclick = () => { const s = readerStation(); if (!s) return; closeReader(); closeSheet(); map.flyTo({ center: [s.lon, s.lat], zoom: Math.max(map.getZoom(), 16) }); };
+readerHooks.navTo = t => { closeReader(); closeSheet(); startNav(t); };
+readerHooks.onOpen = () => overlayOpened('reader', closeReader);
+readerHooks.onClose = () => overlayClosed('reader');
+// Swipe sideways on the reading page to move between stations (RTL like a Hebrew book: swipe right = next).
+{
+  let x0 = null, y0 = 0;
+  $('#readerBody').addEventListener('touchstart', e => { if (e.touches.length === 1) { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; } }, { passive: true });
+  $('#readerBody').addEventListener('touchend', e => {
+    if (x0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0; x0 = null;
+    if (Math.abs(dx) > 90 && Math.abs(dx) > Math.abs(dy) * 2 && !window.getSelection()?.toString()) stepStation(dx > 0 ? 1 : -1);
+  }, { passive: true });
+}
 
 // ---------------------------------------------------------------- files
 $('#fileInput').onchange = async e => {
@@ -1133,9 +1152,9 @@ const panels = {
       root.querySelector('#gGpx')?.addEventListener('click', () => exportRoute(guide.route));
       root.querySelectorAll('[data-gpx]').forEach(b => b.onclick = async () => exportRoute(withEdits(await idb.get('routes', b.dataset.gpx))));
       root.querySelector('#gUnedit')?.addEventListener('click', undoAllEdits);
-      root.querySelector('#gIntro')?.addEventListener('click', () => openReader(guide.route.title, guide.route.intro));
+      root.querySelector('#gIntro')?.addEventListener('click', () => openReader(guide.route.title, guide.route.intro, { route: guide.route, n: null }));
       root.querySelector('#gMap')?.addEventListener('click', async () => { const r = await idb.get('routes', guide.route.id); r?.mapBlob ? openImage(`🗺️ ${r.title}`, r.mapBlob) : toast('המפה המצוירת לא הורדה'); });
-      root.querySelectorAll('[data-read]').forEach(b => b.onclick = () => { const s = guide.route.stations.find(x => String(x.n) === b.dataset.read); openReader(`📖 ${s.n} · ${s.name}`, s.blocks); });
+      root.querySelectorAll('[data-read]').forEach(b => b.onclick = () => openStation(guide.route, b.dataset.read));
       root.querySelectorAll('[data-navto]').forEach(b => b.onclick = () => { const l = guide.route.navLinks[b.dataset.navto]; closeSheet(); startNav({ name: l.label || 'נקודת ניווט', coord: [l.lon, l.lat] }); });
       root.querySelectorAll('[data-start]').forEach(b => b.onclick = async () => startRoute(await idb.get('routes', b.dataset.start)));
       root.querySelectorAll('[data-maps]').forEach(b => b.onclick = async () => downloadRouteMaps(await idb.get('routes', b.dataset.maps)));
@@ -1155,8 +1174,10 @@ const panels = {
         rows.sort(sort === 'near' ? (x, y) => x.dist - y.dist : sort === 'len' ? (x, y) => (x.length_km ?? 1e9) - (y.length_km ?? 1e9) : (x, y) => x.title.localeCompare(y.title, 'he'));
         root.querySelector('#libCount').textContent = `${rows.length} מסלולים${rows.length > 80 ? ' (מוצגים 80 הראשונים)' : ''}`;
         rows = rows.slice(0, 80);
-        list.innerHTML = rows.map(f => `<div class="row"><div class="grow"><div class="title">${esc(f.title)}</div><div class="sub">${savedIds.has(f.id) ? '✓ במכשיר · ' : ''}${esc([f.region, f.length_km ? f.length_km + ' ק"מ' : '', f.difficulty, f.stations ? f.stations + ' תחנות' : '', metaNeedsFix(f) ? '⚠ צריך בדיקה' : '', f.dist < Infinity ? fmtDist(f.dist) + ' ממך' : ''].filter(Boolean).join(' · '))}</div></div>
-          <button class="btn" data-get="${esc(f.id)}">${savedIds.has(f.id) ? 'עדכן' : 'הורד'}</button></div>`).join('') || '<p class="note">לא נמצאו מסלולים.</p>';
+        // A route already on the device whose Drive file changed since (e.g. texts rebuilt from the archive) gets an update badge.
+        const stale = f => { const o = saved.find(x => (x.driveId || x.id) === f.id); return o && f.modifiedTime && (!o.driveModified || o.driveModified < f.modifiedTime); };
+        list.innerHTML = rows.map(f => `<div class="row"><div class="grow"><div class="title">${esc(f.title)}</div><div class="sub">${stale(f) ? '🆕 יש עדכון · ' : savedIds.has(f.id) ? '✓ במכשיר · ' : ''}${esc([f.region, f.length_km ? f.length_km + ' ק"מ' : '', f.difficulty, f.stations ? f.stations + ' תחנות' : '', metaNeedsFix(f) ? '⚠ צריך בדיקה' : '', f.dist < Infinity ? fmtDist(f.dist) + ' ממך' : ''].filter(Boolean).join(' · '))}</div></div>
+          <button class="btn${stale(f) ? ' primary' : ''}" data-get="${esc(f.id)}">${savedIds.has(f.id) ? 'עדכן' : 'הורד'}</button></div>`).join('') || '<p class="note">לא נמצאו מסלולים.</p>';
         list.querySelectorAll('[data-get]').forEach(b => b.onclick = async () => {
           b.disabled = true; b.textContent = '…';
           try {
@@ -1165,10 +1186,31 @@ const panels = {
             const r = await getDriveRoute(tk, f);
             if (r.mapImage) { try { r.mapBlob = await getDriveImage(tk, folderIds, r.mapImage); } catch { /* the map image is optional */ } }
             const old = saved.find(x => x.driveId === f.id); if (old && old.id !== r.id) await idb.del('routes', old.id);
-            await idb.put('routes', r); toast('המסלול נשמר במכשיר, מוריד מפות…');
-            await downloadRouteMaps(r);
+            await idb.put('routes', r);
+            if (guide.route?.id === r.id) await reloadActiveRoute();
+            // An update of a route whose maps are already saved keeps them.
+            if (old && maps[r.id]) { toast('המסלול עודכן'); b.textContent = '✓ עודכן'; b.classList.remove('primary'); }
+            else { toast('המסלול נשמר במכשיר, מוריד מפות…'); await downloadRouteMaps(r); }
           } catch (e) { toast(e.auth ? 'צריך להתחבר שוב לגוגל' : 'לא הצלחתי להוריד מהדרייב'); b.disabled = false; b.textContent = 'הורד'; }
         });
+      };
+      // Routes already on the device whose Drive file is newer are refreshed right away (texts and stations; the
+      // downloaded maps and drawn map stay), so a rebuilt route reaches the phone without tapping "עדכן" on each.
+      const refreshSaved = async () => {
+        const todo = index.map(f => [f, saved.find(x => x.driveId === f.id)])
+          .filter(([f, o]) => o && f.modifiedTime && (!o.driveModified || o.driveModified < f.modifiedTime));
+        let n = 0;
+        for (const [f, o] of todo) {
+          try {
+            const r = await getDriveRoute(token, f);
+            if (o.mapBlob) r.mapBlob = o.mapBlob;
+            if (o.id !== r.id) await idb.del('routes', o.id);
+            await idb.put('routes', r);
+            saved[saved.indexOf(o)] = r; n++;
+            if (guide.route?.id === r.id) { guide.route = withEdits(r); drawGuide(); }
+          } catch { /* stays marked for a manual update */ }
+        }
+        if (n) { toast(n === 1 ? 'מסלול אחד במכשיר עודכן מהדרייב' : `${n} מסלולים במכשיר עודכנו מהדרייב`, 3500); show(); }
       };
       root.querySelector('#drv')?.addEventListener('click', async () => {
         list.innerHTML = '<p class="note">טוען מהדרייב…</p>';
@@ -1182,7 +1224,7 @@ const panels = {
           root.querySelector('#libFilters').classList.toggle('hidden', !index.length);
           if (!res.folder) list.innerHTML = `<p class="note">לא מצאתי בדרייב תיקייה בשם "${DRIVE_FOLDER}".</p>`;
           else if (!index.length) list.innerHTML = '<p class="note">התיקייה ריקה.</p>';
-          else show();
+          else { show(); await refreshSaved(); }
         } catch (e) { list.innerHTML = `<p class="note">${navigator.onLine ? 'לא הצלחתי להתחבר לדרייב. נסה שוב.' : 'אין קליטה. מסלולים שכבר במכשיר עובדים כרגיל.'}</p>`; }
       });
       root.querySelector('#libQ').oninput = debounce(show, 200);

@@ -4,9 +4,31 @@ export { $ };
 
 export const esc = s => String(s ?? '').replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// Android back button: while any overlay (bottom sheet, reading page) is open, one extra history entry sits on top, and
+// "back" closes the top overlay instead of leaving the app. Closing from the UI removes that entry again.
+const overlays = [];
+let guard = false, pendingBack = false;
+export function overlayOpened(name, close) {
+  if (overlays.some(o => o.name === name)) return;
+  overlays.push({ name, close });
+  if (!guard && !pendingBack) { history.pushState({ overlay: 1 }, ''); guard = true; }
+}
+export function overlayClosed(name) {
+  const i = overlays.findIndex(o => o.name === name);
+  if (i < 0) return;
+  overlays.splice(i, 1);
+  if (!overlays.length && guard) { guard = false; pendingBack = true; history.back(); }
+}
+window.addEventListener('popstate', () => {
+  if (pendingBack) pendingBack = false; // our own history.back() finished
+  else { guard = false; overlays[overlays.length - 1]?.close(); }
+  if (overlays.length && !guard) { history.pushState({ overlay: 1 }, ''); guard = true; }
+});
+
 let current = null;
 export function openSheet(name, title, html, onMount) {
   current = name;
+  overlayOpened('sheet', closeSheet);
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
   $('#sheet').classList.remove('hidden');
@@ -15,6 +37,7 @@ export function openSheet(name, title, html, onMount) {
 }
 export function closeSheet() {
   current = null;
+  overlayClosed('sheet');
   $('#sheet').classList.add('hidden');
   document.querySelectorAll('.toolbar button[data-panel]').forEach(b => b.classList.remove('on'));
 }
