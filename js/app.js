@@ -249,6 +249,7 @@ sync.onChange(state => {
   const label = { off: 'מקומי בלבד', signedout: 'לא מחובר', syncing: 'מסנכרן…', live: 'מסונכרן ✓', offline: 'שמור, יסונכרן', error: 'שגיאת סנכרון', denied: 'חשבון לא מורשה' }[state] || state;
   chip.textContent = label;
   chip.classList.toggle('ok', state === 'live');
+  updateBookChip();
 });
 sync.init(async remote => {
   for (const r of remote) {
@@ -998,6 +999,51 @@ async function renderBooks(saved) {
   src.setData(bookRoutes.features(saved || await idb.all('routes')));
 }
 
+// All guided routes from my Drive onto this device, with their drawn map images: new or changed files only.
+// Drive needs a tap to sign in, so a chip in the top bar offers it when the last sync is more than 12 hours old.
+const BOOK_SYNC_EVERY = 12 * 3600e3;
+let bookSyncing = false;
+async function updateBookChip() {
+  const due = sync.enabled && sync.user && settings.books && navigator.onLine && Date.now() - await idb.kvGet('booksSyncedAt', 0) > BOOK_SYNC_EVERY;
+  $('#bookChip').classList.toggle('hidden', !due && !bookSyncing);
+}
+async function syncBooks() {
+  if (bookSyncing) return;
+  bookSyncing = true;
+  const chip = $('#bookChip'); chip.disabled = true; chip.textContent = '📖 מתחבר לדרייב…';
+  let got = 0, failed = 0;
+  try {
+    const token = await sync.driveToken();
+    const res = await listDriveRoutes(token);
+    if (!res.folder) throw new Error('no folder');
+    await bookRoutes.store(res);
+    const saved = await idb.all('routes');
+    const todo = res.files.filter(f => { const o = saved.find(r => r.driveId === f.id); return !o || (f.modifiedTime && (!o.driveModified || o.driveModified < f.modifiedTime)) || (o.mapImage && !o.mapBlob); });
+    for (const [i, f] of todo.entries()) {
+      chip.textContent = `📖 מוריד ${i + 1}/${todo.length}`;
+      try {
+        const r = await getDriveRoute(token, f);
+        const old = saved.find(x => x.driveId === f.id);
+        if (old?.mapBlob && old.mapImage === r.mapImage) r.mapBlob = old.mapBlob;
+        else if (r.mapImage) { try { r.mapBlob = await getDriveImage(token, res.folderIds || [], r.mapImage); } catch { /* the map image is optional */ } }
+        if (old && old.id !== r.id) await idb.del('routes', old.id);
+        await idb.put('routes', r); got++;
+        if (guide.route?.id === r.id) { guide.route = withEdits(r); drawGuide(); }
+      } catch (e) { if (e.auth) throw e; failed++; }
+    }
+    await idb.kvSet('booksSyncedAt', Date.now());
+    toast(got ? `📖 ${got} מסלולים ירדו למכשיר עם המפות המצוירות${failed ? `, ${failed} נכשלו` : ''}` : `📖 כל ${res.files.length} המסלולים כבר במכשיר ומעודכנים`, 4500);
+  } catch (e) {
+    toast(e.auth ? 'צריך להתחבר שוב לגוגל' : navigator.onLine ? 'לא הצלחתי להוריד מהדרייב' : 'אין קליטה');
+  } finally {
+    bookSyncing = false; chip.disabled = false; chip.textContent = '📖 עדכן מסלולי תנ״ך';
+    renderBooks(); updateBookChip();
+    if (sheetOpen() === 'library') panels.library();
+  }
+}
+$('#bookChip').onclick = syncBooks;
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') updateBookChip(); });
+
 async function showBookPopup(f) {
   if (editor) return;
   const p = f.properties, coord = f.geometry.coordinates;
@@ -1011,9 +1057,10 @@ async function showBookPopup(f) {
   popup = new maplibregl.Popup({ maxWidth: '290px' }).setLngLat(coord).setHTML(`<div class="popup book-pop">
     <div class="book-tag ${isTanakh(p.category) ? 'tanakh' : ''}">📖 ${esc(isTanakh(p.category) ? 'מסלול תנ״ך' : (p.category || 'מסלול מודרך'))}</div>
     <h4>${esc(title)}</h4>${sub ? `<p>${esc(sub)}</p>` : ''}
-    <div class="btns"><button class="btn primary" data-act="start">${saved ? 'התחל מסלול' : 'הורד והתחל'}</button><button class="btn" data-act="nav">נווט להתחלה</button></div></div>`).addTo(map);
+    <div class="btns"><button class="btn primary" data-act="start">${saved ? 'התחל מסלול' : 'הורד והתחל'}</button>${saved?.mapBlob ? '<button class="btn" data-act="map">🗺️ המפה</button>' : ''}<button class="btn" data-act="nav">נווט להתחלה</button></div></div>`).addTo(map);
   const el = popup.getElement();
   el.querySelector('[data-act=nav]').onclick = () => { popup.remove(); startNav({ name: `תחילת ${title}`, coord }); };
+  el.querySelector('[data-act=map]')?.addEventListener('click', () => { popup.remove(); openImage(`🗺️ ${title}`, saved.mapBlob); });
   el.querySelector('[data-act=start]').onclick = async e => {
     if (saved) { popup.remove(); return startRoute(saved); }
     const b = e.target; b.disabled = true; b.textContent = 'מוריד…';
@@ -1179,6 +1226,7 @@ const panels = {
     const maps = await idb.kvGet('routeMaps', {});
     openSheet('library', 'מסלולים מודרכים', `
       <p class="note">מסלול עם תחנות: הקו על המפה, וקטע הקריאה של כל תחנה נפתח לבד כשמגיעים אליה (במרחק ${ARRIVE_M} מ'; בתחנות שמוקמו אוטומטית עד 160 מ', ותחנה עם מיקום משוער נפתחת רק בלחיצה). התוכן פרטי ונטען רק מהדרייב שלך או מקובץ.</p>
+      ${sync.enabled && sync.user ? '<div class="btns"><button class="btn" id="bkSync">📖 הורד את כל מסלולי התנ״ך מהדרייב (כולל המפות המצוירות)</button></div>' : ''}
       <div class="btns"><button class="btn primary" id="toNakeb">🥾 מסלולי נקב (${nakeb.rows.length})</button></div>
       ${guide.route ? activeRouteHtml(guide.route, maps) : ''}
       <label class="row"><input type="checkbox" id="autoSpeak" ${guide.autoSpeak ? 'checked' : ''}><div class="grow"><div class="title">🔊 הקראה אוטומטית בהגעה לתחנה</div></div></label>
@@ -1204,6 +1252,7 @@ const panels = {
       <div id="libList"></div>
       <div class="btns"><button class="btn" id="gImport">ייבוא קובץ מסלול מהטלפון</button></div>`, root => {
       root.querySelector('#toNakeb').onclick = () => panels.nakeb();
+      root.querySelector('#bkSync')?.addEventListener('click', syncBooks);
       root.querySelector('#autoSpeak').onchange = e => { guide.autoSpeak = e.target.checked; idb.kvSet('autoSpeak', guide.autoSpeak); };
       root.querySelector('#gStop')?.addEventListener('click', async () => { await guide.stop(); panels.library(); });
       root.querySelector('#gReset')?.addEventListener('click', async () => { await guide.resetProgress(); panels.library(); });

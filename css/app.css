@@ -206,3 +206,4 @@ details.stations .row { cursor: pointer; }
 /* Guided reading routes (📖 book tags) */
 .book-tag { display: inline-block; font-size: 12px; font-weight: 700; color: #8d4b1f; margin-bottom: 4px; }
 .book-tag.tanakh { color: #5e35b1; }
+.chip.book-chip { background: #5e35b1; color: #fff; border-color: #5e35b1; font-weight: 600; cursor: pointer; }
