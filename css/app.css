@@ -202,3 +202,8 @@ details.stations .row { cursor: pointer; }
 .ihm-desc { white-space: pre-line; margin: 4px 0 8px; max-height: 40vh; overflow: auto; }
 .popup .ihm-desc { max-height: 140px; }
 .popup .ihm-src { font-size: 11px; margin-top: 6px; }
+
+/* Guided reading routes (📖 book tags) */
+.book-tag { display: inline-block; font-size: 12px; font-weight: 700; color: #8d4b1f; margin-bottom: 4px; }
+.book-tag.tanakh { color: #5e35b1; }
+.chip.book-chip { background: #5e35b1; color: #fff; border-color: #5e35b1; font-weight: 600; cursor: pointer; }

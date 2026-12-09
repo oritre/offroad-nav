@@ -103,6 +103,28 @@ export const nakeb = {
     return n;
   },
 
+  // Keeps every Nakeb route on this device: fetches the ones missing here or changed on the site.
+  // Many missing (first time on a device) -> one compressed download of all; a few -> one by one.
+  // Returns how many routes were saved now.
+  async syncDevice(onProgress) {
+    if (!this.cfg || !this.rows.length) return 0;
+    const need = [];
+    for (const r of this.rows) {
+      const c = await idb.get('cache', hikeKey(r.id));
+      if (!c || (r.lm && c.data.last_modified !== r.lm)) need.push(r.id);
+    }
+    if (!need.length) return 0;
+    if (need.length > 25) return this.downloadAll(onProgress);
+    let n = 0;
+    for (const id of need) {
+      const r = await fetch(this.url(`hike/${id}`), { cache: 'no-store' });
+      if (!r.ok) break;
+      await idb.put('cache', { key: hikeKey(id), t: Date.now(), data: await r.json() });
+      n++;
+    }
+    return n;
+  },
+
   isNew(row) { return !!row.new && Date.now() - row.new * 1000 < NEW_DAYS * 864e5; },
 
   filtered(f = this.filter) {

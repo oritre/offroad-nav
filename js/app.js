@@ -7,6 +7,7 @@ import { downloadArea, countTiles, cacheStats, clearTiles, MAX_TILES } from './o
 import { guide, openReader, openStation, stepStation, readerStation, readerHooks, changeReadSize, openImage, closeReader, toggleSpeak, normalizeRoute, located, ARRIVE_M } from './guided.js';
 import { applyEdits, editId, needsFix } from './routeEdit.js';
 import { listDriveRoutes, getDriveRoute, getDriveImage, DRIVE_FOLDER } from './drive.js';
+import { bookRoutes, addBookIcons, isTanakh } from './bookroutes.js';
 import { $, esc, openSheet, closeSheet, sheetOpen, toast, swatches, bindSwatches, overlayOpened, overlayClosed } from './ui.js';
 import { IHM, IHM_SITE, IHM_POINT_LAYERS, IHM_ROUTE_LAYERS, ihmCat, ihmDiff, ihmId, ihmName, ihmDesc, ihmLink, osmLink, ihmFullRoute, ihmSearch, addIhmLayers, setIhmVisible } from './ihm.js';
 import { PartsSource, GLYPHS, SPRITE, BLOCKED, getManifest, savedState, downloadLayer, deleteLayer, downloadDem, deleteDem, demEstimate, demTileCount, DEM_MAX_Z, storageInfo, fmtMB, COUNTRY_BOUNDS } from './country.js';
@@ -21,11 +22,13 @@ const settings = {
   hillshade: await idb.kvGet('hillshade', false),
   terrain: await idb.kvGet('terrain', false),
   nakeb: await idb.kvGet('nakebOn', true),
+  books: await idb.kvGet('booksOn', true),
   ihmPoints: await idb.kvGet('ihmPoints', true),
   ihmRoutes: await idb.kvGet('ihmRoutes', true),
   osmTrails: await idb.kvGet('osmTrails', false),
 };
 await nakeb.load();
+await bookRoutes.load();
 // Nakeb state (declared up here: the map's load handler and the sync callback can run before the rest of the module).
 const NAKEB_CFG_ID = 'cfg-nakeb';
 let nakebShown = null, nakebBusy = false, nakebRecheck;
@@ -177,6 +180,14 @@ map.on('load', () => {
     layout: { 'icon-image': 'nakeb-poi', 'icon-allow-overlap': true } });
   map.addLayer({ id: 'nakeb-pts', type: 'symbol', source: 'nakeb',
     layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 7, 0.75, 12, 1] } });
+  // Guided reading routes (Tanakh etc.) from my Drive: book tags, on top of everything else.
+  map.addSource('books', { type: 'geojson', data: empty() });
+  addBookIcons(map);
+  map.addLayer({ id: 'book-pts', type: 'symbol', source: 'books',
+    layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 7, 0.8, 12, 1.05] } });
+  map.on('click', 'book-pts', e => showBookPopup(e.features[0]));
+  map.on('mouseenter', 'book-pts', () => map.getCanvas().style.cursor = 'pointer');
+  map.on('mouseleave', 'book-pts', () => map.getCanvas().style.cursor = '');
   for (const id of ['nakeb-pts', 'nakeb-pois']) {
     map.on('click', id, e => showNakebPopup(e.features[0]));
     map.on('mouseenter', id, () => map.getCanvas().style.cursor = 'pointer');
@@ -198,6 +209,7 @@ map.on('load', () => {
   restoreGuide();
   renderNakeb();
   nakebStartup();
+  renderBooks();
 });
 map.on('moveend', debounce(refreshPois, 800));
 
@@ -237,6 +249,7 @@ sync.onChange(state => {
   const label = { off: 'מקומי בלבד', signedout: 'לא מחובר', syncing: 'מסנכרן…', live: 'מסונכרן ✓', offline: 'שמור, יסונכרן', error: 'שגיאת סנכרון', denied: 'חשבון לא מורשה' }[state] || state;
   chip.textContent = label;
   chip.classList.toggle('ok', state === 'live');
+  updateBookChip();
 });
 sync.init(async remote => {
   for (const r of remote) {
@@ -754,6 +767,8 @@ async function refreshNakeb(loud = false) {
     if (changed) renderNakeb();
     if (added.length) toast(added.length === 1 ? `נקב: מסלול חדש: ${added[0].t}` : `נקב: ${added.length} מסלולים חדשים`, 4500);
     else if (loud) toast(nakeb.rows.length ? `נקב: ${nakeb.rows.length} מסלולים` : 'נקב: הבית עוד מוריד את המסלולים, ננסה שוב בעוד כמה דקות', 4000);
+    // Keep every route on this device too (new ones, changed ones, or all of them on a new device), in the background.
+    nakeb.syncDevice().then(n => { if (n && (loud || added.length || n > 25)) toast(`נקב: ${n} מסלולים נשמרו במכשיר (עובדים בלי קליטה)`, 4000); }).catch(() => {});
     // The Pi is checking the site right now: look again in a few minutes to pick up what it finds.
     clearTimeout(nakebRecheck);
     if (nakeb.syncing) nakebRecheck = setTimeout(() => refreshNakeb(), 3 * 60e3);
@@ -977,6 +992,94 @@ async function openIhmRoute(id, f) {
 // IHM vector tiles for "download area" and route maps, when one of the IHM layers is on.
 const ihmOfflineSources = () => settings.ihmPoints || settings.ihmRoutes ? [IHM] : [];
 
+// ---------------------------------------------------------------- guided routes on the map (📖 book tags)
+async function renderBooks(saved) {
+  const src = map.getSource('books'); if (!src) return;
+  if (!settings.books) return src.setData(empty());
+  src.setData(bookRoutes.features(saved || await idb.all('routes')));
+}
+
+// All guided routes from my Drive onto this device, with their drawn map images: new or changed files only.
+// Drive needs a tap to sign in, so a chip in the top bar offers it when the last sync is more than 12 hours old.
+const BOOK_SYNC_EVERY = 12 * 3600e3;
+let bookSyncing = false;
+async function updateBookChip() {
+  const due = sync.enabled && sync.user && settings.books && navigator.onLine && Date.now() - await idb.kvGet('booksSyncedAt', 0) > BOOK_SYNC_EVERY;
+  $('#bookChip').classList.toggle('hidden', !due && !bookSyncing);
+}
+async function syncBooks() {
+  if (bookSyncing) return;
+  bookSyncing = true;
+  const chip = $('#bookChip'); chip.disabled = true; chip.textContent = '📖 מתחבר לדרייב…';
+  let got = 0, failed = 0;
+  try {
+    const token = await sync.driveToken();
+    const res = await listDriveRoutes(token);
+    if (!res.folder) throw new Error('no folder');
+    await bookRoutes.store(res);
+    const saved = await idb.all('routes');
+    const todo = res.files.filter(f => { const o = saved.find(r => r.driveId === f.id); return !o || (f.modifiedTime && (!o.driveModified || o.driveModified < f.modifiedTime)) || (o.mapImage && !o.mapBlob); });
+    for (const [i, f] of todo.entries()) {
+      chip.textContent = `📖 מוריד ${i + 1}/${todo.length}`;
+      try {
+        const r = await getDriveRoute(token, f);
+        const old = saved.find(x => x.driveId === f.id);
+        if (old?.mapBlob && old.mapImage === r.mapImage) r.mapBlob = old.mapBlob;
+        else if (r.mapImage) { try { r.mapBlob = await getDriveImage(token, res.folderIds || [], r.mapImage); } catch { /* the map image is optional */ } }
+        if (old && old.id !== r.id) await idb.del('routes', old.id);
+        await idb.put('routes', r); got++;
+        if (guide.route?.id === r.id) { guide.route = withEdits(r); drawGuide(); }
+      } catch (e) { if (e.auth) throw e; failed++; }
+    }
+    await idb.kvSet('booksSyncedAt', Date.now());
+    toast(got ? `📖 ${got} מסלולים ירדו למכשיר עם המפות המצוירות${failed ? `, ${failed} נכשלו` : ''}` : `📖 כל ${res.files.length} המסלולים כבר במכשיר ומעודכנים`, 4500);
+  } catch (e) {
+    toast(e.auth ? 'צריך להתחבר שוב לגוגל' : navigator.onLine ? 'לא הצלחתי להוריד מהדרייב' : 'אין קליטה');
+  } finally {
+    bookSyncing = false; chip.disabled = false; chip.textContent = '📖 עדכן מסלולי תנ״ך';
+    renderBooks(); updateBookChip();
+    if (sheetOpen() === 'library') panels.library();
+  }
+}
+$('#bookChip').onclick = syncBooks;
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') updateBookChip(); });
+
+async function showBookPopup(f) {
+  if (editor) return;
+  const p = f.properties, coord = f.geometry.coordinates;
+  const row = p.bookId ? bookRoutes.row(p.bookId) : null;
+  const saved = p.saved ? await idb.get('routes', p.saved) : null;
+  const title = row?.title || saved?.title || p.name;
+  const nSt = row?.stations ?? saved?.stations?.length;
+  const len = row?.length_km ?? (saved?.line?.length ? +(lineLength(saved.line) / 1000).toFixed(1) : null);
+  const sub = [row?.region, len ? `${len} ק"מ` : '', nSt ? `${nSt} תחנות קריאה` : '', saved ? '✓ שמור במכשיר' : ''].filter(Boolean).join(' · ');
+  popup?.remove();
+  popup = new maplibregl.Popup({ maxWidth: '290px' }).setLngLat(coord).setHTML(`<div class="popup book-pop">
+    <div class="book-tag ${isTanakh(p.category) ? 'tanakh' : ''}">📖 ${esc(isTanakh(p.category) ? 'מסלול תנ״ך' : (p.category || 'מסלול מודרך'))}</div>
+    <h4>${esc(title)}</h4>${sub ? `<p>${esc(sub)}</p>` : ''}
+    <div class="btns"><button class="btn primary" data-act="start">${saved ? 'התחל מסלול' : 'הורד והתחל'}</button>${saved?.mapBlob ? '<button class="btn" data-act="map">🗺️ המפה</button>' : ''}<button class="btn" data-act="nav">נווט להתחלה</button></div></div>`).addTo(map);
+  const el = popup.getElement();
+  el.querySelector('[data-act=nav]').onclick = () => { popup.remove(); startNav({ name: `תחילת ${title}`, coord }); };
+  el.querySelector('[data-act=map]')?.addEventListener('click', () => { popup.remove(); openImage(`🗺️ ${title}`, saved.mapBlob); });
+  el.querySelector('[data-act=start]').onclick = async e => {
+    if (saved) { popup.remove(); return startRoute(saved); }
+    const b = e.target; b.disabled = true; b.textContent = 'מוריד…';
+    try {
+      const tk = await sync.driveToken();
+      const r = await getDriveRoute(tk, row);
+      if (r.mapImage) { try { r.mapBlob = await getDriveImage(tk, bookRoutes.folderIds, r.mapImage); } catch { /* the map image is optional */ } }
+      await idb.put('routes', r);
+      popup.remove(); renderBooks();
+      await startRoute(r);
+      toast('המסלול נשמר במכשיר, מוריד מפות…');
+      downloadRouteMaps(r);
+    } catch (err) {
+      toast(err.auth ? 'צריך להתחבר שוב לגוגל' : !sync.enabled || !sync.user ? 'צריך להתחבר עם Google (עוד > התחברות)' : 'לא הצלחתי להוריד מהדרייב');
+      b.disabled = false; b.textContent = 'הורד והתחל';
+    }
+  };
+}
+
 // ---------------------------------------------------------------- panels
 const panels = {
   // Nakeb routes: filters like a hiking app (difficulty, length, duration, area, season, features); the map shows only what passes.
@@ -1008,7 +1111,7 @@ const panels = {
       <div id="nkList"></div>
       ${nakeb.cfg ? `<div class="group">עדכון ושמירה</div>
         <div class="btns"><button class="btn" id="nkRefresh">בדוק עכשיו אם יש חדשים</button><button class="btn" id="nkAll">שמור את כל המסלולים במכשיר</button></div>
-        <p class="note">האפליקציה בודקת לבד בכל פתיחה. מסלול שפתחת נשמר במכשיר ועובד גם בלי קליטה; "שמור את כל המסלולים" שומר את כולם מראש.</p>` : ''}`, root => {
+        <p class="note">בכל פתיחה האפליקציה בודקת אם יש מסלולים חדשים או מעודכנים, ושומרת לבד במכשיר כל מה שחסר בו, כך שכל המסלולים עובדים בלי קליטה.</p>` : ''}`, root => {
       const list = root.querySelector('#nkList');
       const show = () => {
         const here = me?.coord || map.getCenter().toArray();
@@ -1062,6 +1165,7 @@ const panels = {
       <div class="group">שכבות מעל המפה</div>
       ${RASTER_OVERLAYS.map(o => `<label class="row"><input type="checkbox" data-ov="${o.id}" ${settings.overlays.has(o.id) ? 'checked' : ''}>
         <div class="grow"><div class="title">${o.name}</div><div class="sub">${o.sub}</div></div></label>`).join('')}
+      <label class="row"><input type="checkbox" id="bkLayer" ${settings.books ? 'checked' : ''}><div class="grow"><div class="title">📖 מסלולי תנ״ך ומסלולים מודרכים</div><div class="sub">${bookRoutes.rows.length ? `${bookRoutes.rows.length} מסלולים מהדרייב שלך. נקודה ירוקה = שמור במכשיר` : 'נטענים מהדרייב: מסלולים > "הצג מסלולים מהדרייב"'}</div></div></label>
       <label class="row"><input type="checkbox" id="osmTr" ${settings.osmTrails ? 'checked' : ''}><div class="grow"><div class="title">שבילים מסומנים בצבעי הסימון (OSM, כל הארץ)</div><div class="sub">אדום, כחול, ירוק, שחור ושביל ישראל. אחרי הורדה ב"עוד" עובד בלי קליטה</div></div></label>
       <label class="row"><input type="checkbox" id="nkLayer" ${settings.nakeb ? 'checked' : ''}><div class="grow"><div class="title">🥾 מסלולי נקב</div><div class="sub">סינון לפי קושי ועוד: כפתור 🥾 בצד המפה</div></div></label>
       <label class="row"><input type="checkbox" id="hs" ${settings.hillshade ? 'checked' : ''}><div class="grow"><div class="title">הצללת תבליט</div><div class="sub">מדגיש הרים וערוצים</div></div></label>
@@ -1077,6 +1181,7 @@ const panels = {
         map.setLayoutProperty(id, 'visibility', i.checked ? 'visible' : 'none');
         idb.kvSet('overlays', [...settings.overlays]);
       });
+      root.querySelector('#bkLayer').onchange = e => { settings.books = e.target.checked; idb.kvSet('booksOn', settings.books); renderBooks(); };
       root.querySelector('#osmTr').onchange = e => { settings.osmTrails = e.target.checked; idb.kvSet('osmTrails', settings.osmTrails); setTrailsVisible(settings.osmTrails); };
       root.querySelector('#nkLayer').onchange = e => { settings.nakeb = e.target.checked; idb.kvSet('nakebOn', settings.nakeb); if (!settings.nakeb) clearNakebTrack(); renderNakeb(); };
       root.querySelector('#hs').onchange = e => { settings.hillshade = e.target.checked; idb.kvSet('hillshade', settings.hillshade);
@@ -1117,9 +1222,11 @@ const panels = {
 
   async library() {
     const saved = await idb.all('routes');
+    renderBooks(saved);
     const maps = await idb.kvGet('routeMaps', {});
     openSheet('library', 'מסלולים מודרכים', `
       <p class="note">מסלול עם תחנות: הקו על המפה, וקטע הקריאה של כל תחנה נפתח לבד כשמגיעים אליה (במרחק ${ARRIVE_M} מ'; בתחנות שמוקמו אוטומטית עד 160 מ', ותחנה עם מיקום משוער נפתחת רק בלחיצה). התוכן פרטי ונטען רק מהדרייב שלך או מקובץ.</p>
+      ${sync.enabled && sync.user ? '<div class="btns"><button class="btn" id="bkSync">📖 הורד את כל מסלולי התנ״ך מהדרייב (כולל המפות המצוירות)</button></div>' : ''}
       <div class="btns"><button class="btn primary" id="toNakeb">🥾 מסלולי נקב (${nakeb.rows.length})</button></div>
       ${guide.route ? activeRouteHtml(guide.route, maps) : ''}
       <label class="row"><input type="checkbox" id="autoSpeak" ${guide.autoSpeak ? 'checked' : ''}><div class="grow"><div class="title">🔊 הקראה אוטומטית בהגעה לתחנה</div></div></label>
@@ -1145,6 +1252,7 @@ const panels = {
       <div id="libList"></div>
       <div class="btns"><button class="btn" id="gImport">ייבוא קובץ מסלול מהטלפון</button></div>`, root => {
       root.querySelector('#toNakeb').onclick = () => panels.nakeb();
+      root.querySelector('#bkSync')?.addEventListener('click', syncBooks);
       root.querySelector('#autoSpeak').onchange = e => { guide.autoSpeak = e.target.checked; idb.kvSet('autoSpeak', guide.autoSpeak); };
       root.querySelector('#gStop')?.addEventListener('click', async () => { await guide.stop(); panels.library(); });
       root.querySelector('#gReset')?.addEventListener('click', async () => { await guide.resetProgress(); panels.library(); });
@@ -1217,6 +1325,7 @@ const panels = {
         try {
           token = await sync.driveToken();
           const res = await listDriveRoutes(token);
+          if (res.folder) { await bookRoutes.store(res); renderBooks(); }
           folderIds = res.folderIds || [];
           index = res.files.map(f => ({ ...f, search: [f.title, f.region, f.stationNames].filter(Boolean).join(' ').toLowerCase() }));
           const opts = (id, key) => { const el = root.querySelector(id); [...new Set(index.map(f => f[key]).filter(Boolean))].sort((x, y) => x.localeCompare(y, 'he')).forEach(v => el.add(new Option(v, v))); };
