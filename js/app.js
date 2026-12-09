@@ -766,6 +766,8 @@ async function refreshNakeb(loud = false) {
     if (changed) renderNakeb();
     if (added.length) toast(added.length === 1 ? `נקב: מסלול חדש: ${added[0].t}` : `נקב: ${added.length} מסלולים חדשים`, 4500);
     else if (loud) toast(nakeb.rows.length ? `נקב: ${nakeb.rows.length} מסלולים` : 'נקב: הבית עוד מוריד את המסלולים, ננסה שוב בעוד כמה דקות', 4000);
+    // Keep every route on this device too (new ones, changed ones, or all of them on a new device), in the background.
+    nakeb.syncDevice().then(n => { if (n && (loud || added.length || n > 25)) toast(`נקב: ${n} מסלולים נשמרו במכשיר (עובדים בלי קליטה)`, 4000); }).catch(() => {});
     // The Pi is checking the site right now: look again in a few minutes to pick up what it finds.
     clearTimeout(nakebRecheck);
     if (nakeb.syncing) nakebRecheck = setTimeout(() => refreshNakeb(), 3 * 60e3);
@@ -1062,7 +1064,7 @@ const panels = {
       <div id="nkList"></div>
       ${nakeb.cfg ? `<div class="group">עדכון ושמירה</div>
         <div class="btns"><button class="btn" id="nkRefresh">בדוק עכשיו אם יש חדשים</button><button class="btn" id="nkAll">שמור את כל המסלולים במכשיר</button></div>
-        <p class="note">האפליקציה בודקת לבד בכל פתיחה. מסלול שפתחת נשמר במכשיר ועובד גם בלי קליטה; "שמור את כל המסלולים" שומר את כולם מראש.</p>` : ''}`, root => {
+        <p class="note">בכל פתיחה האפליקציה בודקת אם יש מסלולים חדשים או מעודכנים, ושומרת לבד במכשיר כל מה שחסר בו, כך שכל המסלולים עובדים בלי קליטה.</p>` : ''}`, root => {
       const list = root.querySelector('#nkList');
       const show = () => {
         const here = me?.coord || map.getCenter().toArray();
