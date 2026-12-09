@@ -73,6 +73,11 @@ def intro_blocks(soup, col):
     return [b for b in blocks if b[1]]
 
 
+SIDE_BOX = re.compile(r'מושגים|איפה אוכלים|איפה לאכול|לינה')
+# Sections that only tell site members how to download the route file.
+SKIP_SECTION = re.compile(r'קובץ ניווט')
+
+
 def page_blocks(soup, col):
     """The route text in order (sections, paragraphs, highlighted boxes with quotes), before splitting into stations,
     and the side boxes (glossary, where to eat) that go to the intro."""
@@ -81,6 +86,8 @@ def page_blocks(soup, col):
         cls = el.get('class') or []
         if 'text-parts-list' in cls: started = True
         if not started: continue
+        if 'text-parts-list' in cls and (h2 := el.find('h2', recursive=False)) and SKIP_SECTION.search(h2.get_text()):
+            continue
         if 'text-parts-list' in cls or 'important-to-know-block' in cls or 'has-background' in cls:
             for c in el.find_all(recursive=False):
                 if c.name == 'h2':
@@ -110,8 +117,12 @@ def page_blocks(soup, col):
             blocks.append(['d', text_of(el)[0]])
         elif 'short-story-block' in cls:
             t = el.select_one('h3')
-            side.append(['h', clean(t.get_text()) if t else 'מושגים חשובים'])
-            for p in el.select('.content p'): side.append(['p', text_of(p)[0]])
+            title = clean(t.get_text()) if t else 'מושגים חשובים'
+            # Glossary / where-to-eat boxes are reference material for the intro; story boxes ("מעניין לדעת",
+            # "סיפור גילויין של המגילות") belong where they appear in the walk.
+            dest = side if SIDE_BOX.search(title) else blocks
+            dest.append(['h', title])
+            for p in el.select('.content p, .content li'): dest.append(['p', text_of(p)[0].replace('\n', ' ')])
     return [b for b in blocks if b[1]], [b for b in side if b[1]]
 
 
